@@ -1,0 +1,11 @@
+@Agenvory.API_HostAddress = http://localhost:5080
+
+GET {{Agenvory.API_HostAddress}}/health
+Accept: text/plain
+
+###
+
+GET {{Agenvory.API_HostAddress}}/api/v1/ping
+Accept: application/json
+
+###

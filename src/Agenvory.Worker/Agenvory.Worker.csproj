@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>dotnet-Agenvory.Worker-07b8b414-39cc-467d-90cf-5ca47b8cca3e</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Agenvory.Application\Agenvory.Application.csproj" />
+    <ProjectReference Include="..\Agenvory.Infrastructure\Agenvory.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

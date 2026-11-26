@@ -1,0 +1,143 @@
+-- Agenvory AI — initial core schema.
+--
+-- This is a starting schema, not the final production migration. Before a
+-- multi-tenant launch we add composite tenant-scoped constraints, authorization
+-- checks, indexes, data retention and migration tests.
+--
+-- Passwords are stored only as secure hashes through a real authentication system.
+-- API keys must never be stored in these tables as plaintext.
+--
+-- From Milestone 5 onward, EF Core migrations are the source of truth. This file
+-- documents the intended shape and is useful for review and for bootstrapping a
+-- scratch database by hand.
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE organizations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name VARCHAR(200) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email VARCHAR(255) NOT NULL UNIQUE,
+    full_name VARCHAR(200),
+    password_hash TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE organization_members (
+    organization_id UUID REFERENCES organizations(id),
+    user_id UUID REFERENCES users(id),
+    role VARCHAR(50) NOT NULL DEFAULT 'Member',
+    PRIMARY KEY (organization_id, user_id)
+);
+
+CREATE TABLE agents (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name VARCHAR(100) NOT NULL,
+    role VARCHAR(100) NOT NULL,
+    description TEXT,
+    system_prompt TEXT NOT NULL,
+    model VARCHAR(150) NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE conversations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id),
+    user_id UUID REFERENCES users(id),
+    title VARCHAR(300),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id UUID NOT NULL REFERENCES conversations(id),
+    role VARCHAR(50) NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE agent_runs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID NOT NULL REFERENCES organizations(id),
+    conversation_id UUID REFERENCES conversations(id),
+    user_id UUID REFERENCES users(id),
+    user_input TEXT NOT NULL,
+    final_output TEXT,
+    status VARCHAR(50) NOT NULL DEFAULT 'Pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+
+CREATE TABLE agent_executions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_run_id UUID NOT NULL REFERENCES agent_runs(id),
+    agent_id UUID NOT NULL REFERENCES agents(id),
+    input TEXT,
+    output TEXT,
+    status VARCHAR(50) NOT NULL DEFAULT 'Pending',
+    execution_order INT NOT NULL DEFAULT 0,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ
+);
+
+CREATE TABLE tools (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name VARCHAR(100) NOT NULL UNIQUE,
+    description TEXT,
+    input_schema JSONB NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE agent_tools (
+    agent_id UUID REFERENCES agents(id),
+    tool_id UUID REFERENCES tools(id),
+    PRIMARY KEY (agent_id, tool_id)
+);
+
+CREATE TABLE tool_executions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_execution_id UUID NOT NULL REFERENCES agent_executions(id),
+    tool_name VARCHAR(100) NOT NULL,
+    input_json JSONB,
+    output_json JSONB,
+    status VARCHAR(50) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE memories (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID NOT NULL REFERENCES organizations(id),
+    content TEXT NOT NULL,
+    category VARCHAR(100),
+    metadata JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE usage_records (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_run_id UUID NOT NULL REFERENCES agent_runs(id),
+    agent_id UUID REFERENCES agents(id),
+    model VARCHAR(150),
+    input_tokens INT DEFAULT 0,
+    output_tokens INT DEFAULT 0,
+    estimated_cost NUMERIC(18,8) DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE approvals (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_run_id UUID NOT NULL REFERENCES agent_runs(id),
+    action_description TEXT NOT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'Pending',
+    approved_by UUID REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Not yet defined: workflows, workflow_steps. They arrive with the workflow
+-- module so their shape follows the orchestrator's real task-plan model rather
+-- than a guess made up front.

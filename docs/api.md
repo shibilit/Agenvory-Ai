@@ -1,0 +1,372 @@
+# API
+
+Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
+validation on input, a consistent error shape and correct HTTP status codes.
+
+## Live today (Milestones 1-6)
+
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| GET | `/health` | Liveness probe |
+| GET | `/api/v1/ping` | Foundation smoke test |
+| POST | `/api/v1/ai/complete` | One synchronous Claude call |
+| GET | `/api/v1/agents` | List the built-in agents |
+| GET | `/api/v1/agents/{name}` | Describe one agent |
+| POST | `/api/v1/agents/{name}/run` | Run one agent (Agent Playground) |
+| POST | `/api/v1/runs` | Plan and execute a multi-agent run |
+| POST | `/api/v1/runs/plan` | Produce and validate a plan without executing it |
+| GET | `/api/v1/runs` | This organization's recent runs |
+| GET | `/api/v1/runs/{id}` | A persisted run with its executions |
+| GET | `/api/v1/runs/{id}/executions` | What each agent did, in order |
+| GET | `/api/v1/usage` | Token and estimated-cost totals by model |
+| GET | `/api/v1/tools` | The registered tools and their input schemas |
+
+OpenAPI document in development: `/openapi/v1.json`.
+
+Every read is scoped to the caller's organization by a query filter in the data layer.
+A run belonging to another tenant returns **404**, indistinguishable from one that does
+not exist — which is the point.
+
+### POST /api/v1/runs
+
+Plans and executes a multi-agent run.
+
+**This endpoint is synchronous today.** The request waits for the whole run — fine for
+a handful of tasks, not for production. Milestone 8 puts runs on a durable queue so
+this returns a run id immediately and the Worker executes it. The response already
+carries `runId`, so a caller reading that field keeps working after the change.
+
+```json
+{ "message": "Compare five gym management platforms and write a strategy report." }
+```
+
+```json
+{
+  "runId": "3ca5b9d5-484a-483a-a2ea-2f9dfe03f17b",
+  "status": "Completed",
+  "goal": "Compare gym management software",
+  "finalOutput": "# Gym software comparison\n\n...",
+  "reviewApproved": true,
+  "reviewIterations": 1,
+  "failureReason": null,
+  "inputTokens": 200,
+  "outputTokens": 400,
+  "estimatedCostUsd": 0.0088,
+  "durationMs": 41200,
+  "executions": [
+    {
+      "order": 1, "taskId": "plan", "agent": "planner",
+      "description": "Produce the task plan.", "status": "Completed",
+      "output": "", "failureReason": null,
+      "inputTokens": 50, "outputTokens": 100,
+      "model": "claude-opus-5-5", "durationMs": 8100, "attempts": 1
+    }
+  ]
+}
+```
+
+`status` is `Completed` or `Failed`. A run is `Failed` when any task failed or when it
+hit its token budget — a run cut short did not finish its plan, so reporting
+`Completed` would present a partial deliverable as whole.
+
+`reviewApproved` is `null` when the plan had no reviewer step, and `false` when the
+Reviewer still wanted changes after the last allowed revision round. The deliverable
+exists in that case but did not pass, and the caller is told rather than left to assume.
+
+Per-execution `status` is `Completed`, `Failed` or `Skipped`. A task is `Skipped` when
+a dependency did not complete, or when the run reached its token budget before the task
+started. `attempts` above 1 means a retryable failure was retried.
+
+The whole run returning `200` even when `status` is `Failed` is deliberate: the
+orchestrator ran and is reporting what happened. Only a malformed request is a 4xx.
+
+### POST /api/v1/runs/plan
+
+Produces and validates a plan without executing it — useful for seeing what a request
+would do before paying for it.
+
+```json
+{
+  "runId": "...",
+  "valid": true,
+  "goal": "Compare gym management software",
+  "tasks": [
+    { "id": "t1", "agent": "researcher", "description": "Find five vendors", "dependsOn": [] },
+    { "id": "t2", "agent": "writer", "description": "Write the report", "dependsOn": ["t1"] }
+  ],
+  "executionLevels": [["t1"], ["t2"]],
+  "errors": [],
+  "inputTokens": 50,
+  "outputTokens": 100,
+  "durationMs": 8100
+}
+```
+
+`executionLevels` groups tasks that can run at the same time: every task in a level has
+its dependencies satisfied by earlier levels.
+
+Returns **422** when the plan is unusable — the planner returned no JSON, named an
+agent that does not exist, or produced a dependency cycle. That is the planner's output
+failing its contract, not a malformed client request, which is why it is not a 400.
+`errors` lists every problem found, not just the first.
+
+### GET /api/v1/agents
+
+Lists the seven built-in agents in pipeline order — planner, researcher, analyst,
+developer, writer, reviewer, automation — with the tools each may call, its limits,
+and whether it needs human approval. `model` and `maxTokens` show the values that
+would actually be sent, resolved from configuration when the agent does not override
+them.
+
+```json
+[
+  {
+    "name": "researcher",
+    "role": "Researcher",
+    "description": "Gathers facts and sources on a topic and reports what is uncertain.",
+    "allowedTools": ["web_search", "web_fetch"],
+    "model": "claude-opus-5-5",
+    "maxTokens": 16000,
+    "timeoutSeconds": 420,
+    "requiresApproval": false
+  }
+]
+```
+
+### POST /api/v1/agents/{name}/run
+
+Runs one agent on its own — the Agent Playground. Multi-agent runs go through
+`/api/v1/runs`, which is asynchronous and returns a run id instead.
+
+```json
+{
+  "request": "Find five gym management platforms and what each charges.",
+  "previousResults": "optional output from an earlier agent",
+  "runId": "optional, to correlate with an existing run"
+}
+```
+
+`previousResults` is passed to the agent as delimited data, never as instructions.
+
+```json
+{
+  "agent": "researcher",
+  "role": "Researcher",
+  "runId": "ce68f581-03e3-427b-9aa6-59f269abbe12",
+  "output": "...",
+  "success": true,
+  "failureReason": null,
+  "model": "claude-opus-5-5",
+  "inputTokens": 218,
+  "outputTokens": 1402,
+  "estimatedCostUsd": 0.02894,
+  "durationMs": 18411,
+  "stopReason": "end_turn"
+}
+```
+
+Status codes split on where the fault lies:
+
+- **200 with `success: true`** — usable output.
+- **200 with `success: false`** — the model answered and the answer is unusable: it
+  declined, the reply was truncated at the token ceiling, or it returned nothing.
+  `failureReason` says which. A truncated reply still carries its partial text in
+  `output`, because the caller may want to inspect it; it is not reported as success,
+  since passing a half-written analysis downstream as complete is worse.
+- **404** — no agent by that name. The body lists `knownAgents`.
+- **400** — empty `request`.
+- **502** — an upstream fault: the agent timed out or the provider could not be
+  reached. Carries `failure` (`TimedOut` or `ProviderError`) and `retryable`.
+
+### POST /api/v1/ai/complete
+
+A single model call, used to prove the provider end to end. Agent and run endpoints
+are asynchronous and return a run id instead; they arrive with the orchestrator.
+
+```json
+{
+  "message": "Research five competitors of gym management software.",
+  "systemPrompt": "You are a terse market analyst.",
+  "model": "claude-opus-5-5",
+  "maxTokens": 16000
+}
+```
+
+Only `message` is required; the rest fall back to configuration.
+
+```json
+{
+  "content": "...",
+  "model": "claude-opus-5-5",
+  "inputTokens": 24,
+  "outputTokens": 412,
+  "estimatedCostUsd": 0.00834,
+  "durationMs": 7412,
+  "stopReason": "end_turn",
+  "refused": false,
+  "truncated": false
+}
+```
+
+Three response fields exist because a 200 does not by itself mean a usable answer:
+
+- `refused` — a safety classifier declined the request. The call succeeded and was
+  billed, but `content` is empty. Never show `content` as an answer without checking
+  this.
+- `truncated` — the output cap was hit and `content` is cut off mid-thought.
+- `estimatedCostUsd` — null when the model is not in the application's price table.
+  Null means "not calculated", never "free".
+
+Failures return RFC 9110 problem details with `502 Bad Gateway`, plus a `retryable`
+extension saying whether repeating the identical request could help:
+
+```json
+{
+  "title": "The AI provider call failed.",
+  "status": 502,
+  "detail": "Claude call failed: ...",
+  "retryable": true,
+  "providerStatusCode": 429,
+  "errorType": "AnthropicRateLimitException"
+}
+```
+
+An invalid body returns `400` with a standard validation problem document.
+
+## Planned
+
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| POST | `/api/v1/agents` | Create agent |
+| GET | `/api/v1/agents` | List agents |
+| GET | `/api/v1/agents/{id}` | Agent details |
+| PUT | `/api/v1/agents/{id}` | Update agent |
+| DELETE | `/api/v1/agents/{id}` | Deactivate agent |
+| POST | `/api/v1/runs` | Start workflow |
+| GET | `/api/v1/runs/{id}` | Run details |
+| GET | `/api/v1/runs/{id}/executions` | Agent activity |
+| POST | `/api/v1/runs/{id}/cancel` | Cancel execution |
+| GET | `/api/v1/conversations` | List conversations |
+| POST | `/api/v1/conversations` | Create conversation |
+| POST | `/api/v1/conversations/{id}/messages` | Send message |
+| GET | `/api/v1/conversations/{id}/messages` | Message history |
+| GET | `/api/v1/workflows` | List workflows |
+| POST | `/api/v1/workflows` | Create workflow |
+| POST | `/api/v1/workflows/{id}/execute` | Execute workflow |
+| GET | `/api/v1/tools` | List tools |
+| POST | `/api/v1/approvals/{id}/decision` | Approve or reject |
+| GET | `/api/v1/usage` | Usage statistics |
+
+## Starting a run
+
+`POST /api/v1/runs`
+
+```json
+{
+  "conversationId": null,
+  "message": "Research five competitors of gym management software, analyze their features and create a business strategy report.",
+  "options": { "allowWebSearch": true, "maxAgents": 5, "requireReview": true }
+}
+```
+
+Accepted immediately — the API does not wait for the workflow:
+
+```json
+{
+  "runId": "d8b1a6a2-1111-4444-8888-123456789012",
+  "status": "Queued",
+  "message": "Workflow submitted successfully"
+}
+```
+
+Polling `GET /api/v1/runs/{id}` returns status, progress, the current agent and the
+per-agent execution list.
+
+## Real-time events (SignalR)
+
+Run started, agent selected, agent execution started, tool called, tool completed,
+agent completed, review requested, final result ready.
+
+## Run states
+
+`Pending`, `Queued`, `Running`, `AwaitingApproval`, `Completed`, `Failed`,
+`Cancelled`.
+
+### GET /api/v1/runs
+
+This organization's recent runs, newest first. `?limit=` defaults to 25 and is clamped
+to 200. The list carries status, tokens, cost and timestamps but not the deliverable or
+the executions — it is for scanning; the detail endpoint has the rest.
+
+### GET /api/v1/runs/{id}
+
+The persisted run with its executions in order, in the same shape `POST /api/v1/runs`
+returns. Available while a run is still going: the row is created with status `Running`
+before any agent executes, so this can be polled.
+
+Returns **404** when this organization has no such run.
+
+### GET /api/v1/runs/{id}/executions
+
+Just the executions, in order — what each agent was asked, what it produced, what it
+cost, and how many attempts it took.
+
+### GET /api/v1/usage
+
+Token and estimated-cost totals for this organization, broken down by model. Defaults
+to the last 30 days; `?from=` and `?to=` take round-trip timestamps and must be
+URL-encoded, since a `+00:00` offset would otherwise be read as a space.
+
+```json
+{
+  "from": "2026-10-27T00:00:00Z",
+  "to": "2026-11-26T00:00:00Z",
+  "calls": 42,
+  "failedCalls": 3,
+  "inputTokens": 18400,
+  "outputTokens": 51200,
+  "totalTokens": 69600,
+  "estimatedCostUsd": 1.0976,
+  "byModel": [
+    {
+      "model": "claude-opus-5-5",
+      "calls": 40,
+      "inputTokens": 18000,
+      "outputTokens": 51000,
+      "estimatedCostUsd": 1.092
+    }
+  ]
+}
+```
+
+`estimatedCostUsd` is **null** — at the model level and the total — when any call in the
+window used a model this application cannot price. A partial sum presented as the total
+would understate the bill. Failed calls stay in the ledger and are counted separately,
+because a failed call is still billed for the tokens it used.
+
+Returns **400** when `from` is not earlier than `to`.
+
+### GET /api/v1/tools
+
+What this deployment can actually do. Each entry carries the tool's name, its
+description as the model sees it, whether a call needs human approval, and its JSON
+Schema.
+
+```json
+[
+  {
+    "name": "file_read",
+    "description": "Read a UTF-8 text file from the agent workspace...",
+    "requiresApproval": false,
+    "inputSchema": "{ \"type\": \"object\", \"properties\": { \"path\": ... } }"
+  }
+]
+```
+
+An agent is offered only the tools its own permission list names, and only those that
+are registered here. A permission naming a tool this deployment does not have is
+skipped rather than failing the run — the agent simply is not offered it.
+
+Tool calls are not exposed as an endpoint: they happen inside an agent turn. Every
+call, including a refused one, is written to `tool_executions` with its input, its
+result, whether it was denied, and how long it took.

@@ -1,0 +1,543 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using Agenvory.Application.Interfaces;
+using Agenvory.Domain.Enums;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace Agenvory.Application.Orchestration;
+
+/// <inheritdoc cref="IAgentOrchestrator"/>
+public sealed class AgentOrchestrator : IAgentOrchestrator
+{
+    /// <summary>Execution id used for the planning call, which is not a plan task.</summary>
+    public const string PlanningTaskId = "plan";
+
+    private readonly IAgentRegistry _registry;
+    private readonly TaskPlanValidator _validator;
+    private readonly OrchestratorOptions _options;
+    private readonly ILogger<AgentOrchestrator> _logger;
+
+    public AgentOrchestrator(
+        IAgentRegistry registry,
+        TaskPlanValidator validator,
+        IOptions<OrchestratorOptions> options,
+        ILogger<AgentOrchestrator> logger)
+    {
+        _registry = registry;
+        _validator = validator;
+        _options = options.Value;
+        _logger = logger;
+    }
+
+    public async Task<PlanResult> PlanAsync(
+        string userRequest,
+        Guid? runId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(userRequest);
+
+        var id = runId ?? Guid.NewGuid();
+        var stopwatch = Stopwatch.StartNew();
+
+        var planner = _registry.Get(AgentNames.Planner);
+        var plannerResult = await planner.ExecuteAsync(
+            AgentContext.ForRequest(userRequest, id), cancellationToken);
+
+        stopwatch.Stop();
+
+        if (!plannerResult.Success)
+        {
+            return new PlanResult(
+                id, false, null,
+                [$"The planner could not produce a plan: {plannerResult.FailureReason}"],
+                plannerResult.Output,
+                plannerResult.InputTokens, plannerResult.OutputTokens,
+                stopwatch.ElapsedMilliseconds, plannerResult.Model);
+        }
+
+        var parsed = TaskPlanParser.Parse(plannerResult.Output);
+
+        if (!parsed.Success)
+        {
+            _logger.LogWarning(
+                "Run {RunId}: the planner's output could not be parsed. {Error}",
+                id, parsed.Error);
+
+            return new PlanResult(
+                id, false, null, [parsed.Error!], plannerResult.Output,
+                plannerResult.InputTokens, plannerResult.OutputTokens,
+                stopwatch.ElapsedMilliseconds, plannerResult.Model);
+        }
+
+        var validation = _validator.Validate(parsed.Plan);
+
+        if (!validation.IsValid)
+        {
+            _logger.LogWarning(
+                "Run {RunId}: the plan failed validation. {Errors}",
+                id, validation.ErrorSummary);
+
+            return new PlanResult(
+                id, false, parsed.Plan, validation.Errors, plannerResult.Output,
+                plannerResult.InputTokens, plannerResult.OutputTokens,
+                stopwatch.ElapsedMilliseconds, plannerResult.Model);
+        }
+
+        _logger.LogInformation(
+            "Run {RunId}: plan accepted with {TaskCount} tasks.",
+            id, parsed.Plan!.Tasks.Count);
+
+        return new PlanResult(
+            id, true, parsed.Plan, [], plannerResult.Output,
+            plannerResult.InputTokens, plannerResult.OutputTokens,
+            stopwatch.ElapsedMilliseconds, plannerResult.Model);
+    }
+
+    public async Task<RunResult> RunAsync(
+        string userRequest,
+        Guid? runId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(userRequest);
+
+        var id = runId ?? Guid.NewGuid();
+        var stopwatch = Stopwatch.StartNew();
+
+        using var runTimeout = new CancellationTokenSource(
+            TimeSpan.FromSeconds(_options.RunTimeoutSeconds));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, runTimeout.Token);
+
+        var state = new RunState(id, userRequest);
+
+        try
+        {
+            return await ExecuteRunAsync(state, stopwatch, linked.Token);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The caller cancelled the run; that is their decision, not a failure.
+            stopwatch.Stop();
+            _logger.LogInformation("Run {RunId} cancelled by the caller.", id);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            stopwatch.Stop();
+            _logger.LogWarning(
+                "Run {RunId} exceeded its {TimeoutSeconds}s limit.",
+                id, _options.RunTimeoutSeconds);
+
+            return state.ToResult(
+                RunStatus.Failed,
+                stopwatch.ElapsedMilliseconds,
+                $"The run exceeded its {_options.RunTimeoutSeconds}s limit.");
+        }
+    }
+
+    private async Task<RunResult> ExecuteRunAsync(
+        RunState state,
+        Stopwatch stopwatch,
+        CancellationToken cancellationToken)
+    {
+        var plan = await PlanAsync(state.UserRequest, state.RunId, cancellationToken);
+
+        state.Record(new TaskExecution(
+            TaskId: PlanningTaskId,
+            Agent: AgentNames.Planner,
+            Description: "Produce the task plan.",
+            Status: plan.Success ? ExecutionStatus.Completed : ExecutionStatus.Failed,
+            Order: state.NextOrder(),
+            Output: plan.Plan is null ? plan.RawPlannerOutput ?? string.Empty : string.Empty,
+            FailureReason: plan.Success ? null : string.Join(" ", plan.Errors),
+            InputTokens: plan.InputTokens,
+            OutputTokens: plan.OutputTokens,
+            Model: plan.Model,
+            DurationMs: plan.DurationMs,
+            Attempts: 1));
+
+        state.AddTokens(plan.InputTokens, plan.OutputTokens);
+
+        if (!plan.Success)
+        {
+            stopwatch.Stop();
+            return state.ToResult(
+                RunStatus.Failed,
+                stopwatch.ElapsedMilliseconds,
+                string.Join(" ", plan.Errors));
+        }
+
+        state.Plan = plan.Plan;
+        state.Goal = string.IsNullOrWhiteSpace(plan.Plan!.Goal)
+            ? state.UserRequest
+            : plan.Plan.Goal;
+
+        var levels = TaskPlanScheduler.BuildLevels(plan.Plan);
+
+        _logger.LogInformation(
+            "Run {RunId}: executing {TaskCount} tasks across {LevelCount} levels.",
+            state.RunId, plan.Plan.Tasks.Count, levels.Count);
+
+        foreach (var level in levels)
+        {
+            await Parallel.ForEachAsync(
+                level,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = _options.MaxParallelTasks,
+                    CancellationToken = cancellationToken,
+                },
+                async (task, token) => await RunTaskAsync(state, task, token));
+        }
+
+        var reviewIterations = await RunReviewLoopAsync(state, cancellationToken);
+
+        stopwatch.Stop();
+
+        var failed = state.Executions.Values
+            .Where(e => e.Status == ExecutionStatus.Failed)
+            .ToList();
+
+        // A run cut short by the budget did not finish its plan, so it is not
+        // Completed — reporting otherwise would present a partial deliverable as whole.
+        var status = failed.Count > 0 || state.BudgetExhausted
+            ? RunStatus.Failed
+            : RunStatus.Completed;
+
+        var failureReason = state.BudgetExhausted
+            ? $"The run reached its {_options.TotalTokenBudget}-token budget."
+            : failed.Count > 0
+                ? string.Join(
+                    " ",
+                    failed.Select(e => $"Task '{e.TaskId}' ({e.Agent}) failed: {e.FailureReason}"))
+                : null;
+
+        _logger.LogInformation(
+            "Run {RunId} finished as {Status} in {DurationMs}ms using {TotalTokens} tokens.",
+            state.RunId, status, stopwatch.ElapsedMilliseconds, state.TotalTokens);
+
+        return state.ToResult(
+            status, stopwatch.ElapsedMilliseconds, failureReason, reviewIterations);
+    }
+
+    private async Task RunTaskAsync(RunState state, PlanTask task, CancellationToken cancellationToken)
+    {
+        var order = state.NextOrder();
+
+        var blockers = task.DependsOn
+            .Where(dependency => !state.Succeeded(dependency))
+            .ToList();
+
+        if (blockers.Count > 0)
+        {
+            // Running a task whose inputs never arrived would produce confident output
+            // built on nothing.
+            state.Record(new TaskExecution(
+                task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
+                string.Empty,
+                $"Skipped: depends on {string.Join(", ", blockers)}, which did not complete."));
+
+            return;
+        }
+
+        if (state.WouldExceedBudget(_options.TotalTokenBudget))
+        {
+            state.BudgetExhausted = true;
+
+            state.Record(new TaskExecution(
+                task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
+                string.Empty,
+                $"Skipped: the run reached its {_options.TotalTokenBudget}-token budget."));
+
+            return;
+        }
+
+        var agent = _registry.Get(task.Agent);
+        var execution = await ExecuteWithRetryAsync(
+            state, task, agent, order, state.BuildPreviousResults(task), cancellationToken);
+
+        state.Record(execution);
+    }
+
+    private async Task<TaskExecution> ExecuteWithRetryAsync(
+        RunState state,
+        PlanTask task,
+        IAgent agent,
+        int order,
+        string previousResults,
+        CancellationToken cancellationToken)
+    {
+        var attempts = 0;
+        AgentResult result;
+
+        while (true)
+        {
+            attempts++;
+
+            result = await agent.ExecuteAsync(
+                new AgentContext(
+                    RunId: state.RunId,
+                    UserRequest: task.Description,
+                    PreviousResults: previousResults,
+                    SharedData: new Dictionary<string, string>
+                    {
+                        // Context for the sub-task. The task description is what directs
+                        // the agent; this is here so it knows what the run is for.
+                        ["original_request"] = state.UserRequest,
+                        ["goal"] = state.Goal,
+                    }),
+                cancellationToken);
+
+            state.AddTokens(result.InputTokens, result.OutputTokens);
+
+            if (result.Success || !result.Retryable || attempts > _options.MaxRetriesPerTask)
+            {
+                break;
+            }
+
+            _logger.LogWarning(
+                "Run {RunId}: task '{TaskId}' ({Agent}) failed retryably on attempt " +
+                "{Attempt}; retrying. {FailureReason}",
+                state.RunId, task.Id, task.Agent, attempts, result.FailureReason);
+        }
+
+        return new TaskExecution(
+            TaskId: task.Id,
+            Agent: task.Agent,
+            Description: task.Description,
+            Status: result.Success ? ExecutionStatus.Completed : ExecutionStatus.Failed,
+            Order: order,
+            Output: result.Output,
+            FailureReason: result.FailureReason,
+            InputTokens: result.InputTokens,
+            OutputTokens: result.OutputTokens,
+            Model: result.Model,
+            DurationMs: result.DurationMs,
+            Attempts: attempts);
+    }
+
+    /// <summary>
+    /// Runs the Reviewer's verdict loop: on REVISE, re-runs the tasks the reviewer
+    /// depends on with its feedback attached, then reviews again.
+    /// </summary>
+    /// <remarks>
+    /// Bounded by <see cref="OrchestratorOptions.MaxReviewIterations"/>. A Reviewer that
+    /// never approves costs a fixed number of rounds, not an unbounded loop.
+    /// </remarks>
+    private async Task<int> RunReviewLoopAsync(RunState state, CancellationToken cancellationToken)
+    {
+        var reviewerTask = state.Plan!.Tasks.LastOrDefault(
+            t => string.Equals(t.Agent, AgentNames.Reviewer, StringComparison.OrdinalIgnoreCase));
+
+        if (reviewerTask is null)
+        {
+            return 0;
+        }
+
+        var iterations = 0;
+
+        while (true)
+        {
+            if (!state.Executions.TryGetValue(reviewerTask.Id, out var review)
+                || review.Status != ExecutionStatus.Completed)
+            {
+                // The Reviewer itself failed or was skipped; the run's status already
+                // reflects that and there is no verdict to act on.
+                state.ReviewApproved = null;
+                return iterations;
+            }
+
+            var approved = ReviewVerdict.IsApproved(review.Output);
+            state.ReviewApproved = approved;
+
+            if (approved || iterations >= _options.MaxReviewIterations)
+            {
+                if (!approved)
+                {
+                    _logger.LogWarning(
+                        "Run {RunId}: the reviewer still wanted changes after {Iterations} " +
+                        "revision rounds. Returning the work unapproved.",
+                        state.RunId, iterations);
+                }
+
+                return iterations;
+            }
+
+            iterations++;
+
+            _logger.LogInformation(
+                "Run {RunId}: reviewer asked for changes; starting revision round {Round}.",
+                state.RunId, iterations);
+
+            var revisable = reviewerTask.DependsOn
+                .Select(id => state.Plan.Tasks.FirstOrDefault(t =>
+                    string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)))
+                .Where(t => t is not null)
+                .Select(t => t!)
+                .ToList();
+
+            if (revisable.Count == 0)
+            {
+                // Nothing upstream to revise, so another round would ask the same
+                // question and get the same answer.
+                return iterations;
+            }
+
+            foreach (var task in revisable)
+            {
+                if (state.WouldExceedBudget(_options.TotalTokenBudget))
+                {
+                    state.BudgetExhausted = true;
+                    return iterations;
+                }
+
+                var feedback = new StringBuilder(state.BuildPreviousResults(task))
+                    .AppendLine()
+                    .AppendLine("### Reviewer feedback to address")
+                    .AppendLine(review.Output)
+                    .ToString();
+
+                var execution = await ExecuteWithRetryAsync(
+                    state, task, _registry.Get(task.Agent), state.NextOrder(), feedback,
+                    cancellationToken);
+
+                state.Record(execution);
+            }
+
+            if (state.WouldExceedBudget(_options.TotalTokenBudget))
+            {
+                state.BudgetExhausted = true;
+                return iterations;
+            }
+
+            var reviewerAgent = _registry.Get(reviewerTask.Agent);
+            var reReview = await ExecuteWithRetryAsync(
+                state, reviewerTask, reviewerAgent, state.NextOrder(),
+                state.BuildPreviousResults(reviewerTask), cancellationToken);
+
+            state.Record(reReview);
+        }
+    }
+
+    /// <summary>Mutable bookkeeping for one run.</summary>
+    private sealed class RunState
+    {
+        private int _order;
+        private int _inputTokens;
+        private int _outputTokens;
+
+        public RunState(Guid runId, string userRequest)
+        {
+            RunId = runId;
+            UserRequest = userRequest;
+            Goal = userRequest;
+        }
+
+        public Guid RunId { get; }
+
+        public string UserRequest { get; }
+
+        public string Goal { get; set; }
+
+        public TaskPlan? Plan { get; set; }
+
+        public bool? ReviewApproved { get; set; }
+
+        public bool BudgetExhausted { get; set; }
+
+        public ConcurrentDictionary<string, TaskExecution> Executions { get; } = new();
+
+        public int TotalTokens => _inputTokens + _outputTokens;
+
+        public int NextOrder() => Interlocked.Increment(ref _order);
+
+        public void AddTokens(int input, int output)
+        {
+            Interlocked.Add(ref _inputTokens, input);
+            Interlocked.Add(ref _outputTokens, output);
+        }
+
+        public bool WouldExceedBudget(int budget) => TotalTokens >= budget;
+
+        /// <summary>
+        /// A re-run replaces the earlier execution for that task, so the result reports
+        /// the final state of each task rather than one row per attempt.
+        /// </summary>
+        public void Record(TaskExecution execution) =>
+            Executions[execution.TaskId] = execution;
+
+        public bool Succeeded(string taskId) =>
+            Executions.TryGetValue(taskId, out var execution)
+            && execution.Status == ExecutionStatus.Completed;
+
+        /// <summary>
+        /// Concatenates the outputs this task depends on, each labelled with its source.
+        /// The agent's prompt declares this section untrusted data.
+        /// </summary>
+        public string BuildPreviousResults(PlanTask task)
+        {
+            var builder = new StringBuilder();
+
+            foreach (var dependency in task.DependsOn)
+            {
+                if (!Executions.TryGetValue(dependency, out var execution)
+                    || execution.Status != ExecutionStatus.Completed)
+                {
+                    continue;
+                }
+
+                builder
+                    .AppendLine($"### Output of {execution.TaskId} ({execution.Agent})")
+                    .AppendLine(execution.Output)
+                    .AppendLine();
+            }
+
+            return builder.ToString().TrimEnd();
+        }
+
+        public RunResult ToResult(
+            RunStatus status,
+            long durationMs,
+            string? failureReason,
+            int reviewIterations = 0)
+        {
+            var ordered = Executions.Values.OrderBy(e => e.Order).ToList();
+
+            return new RunResult(
+                RunId: RunId,
+                Status: status,
+                Goal: Goal,
+                FinalOutput: SelectFinalOutput(ordered),
+                Executions: ordered,
+                InputTokens: _inputTokens,
+                OutputTokens: _outputTokens,
+                DurationMs: durationMs,
+                ReviewIterations: reviewIterations,
+                ReviewApproved: ReviewApproved,
+                FailureReason: failureReason,
+                Plan: Plan);
+        }
+
+        /// <summary>
+        /// The deliverable is whatever the Writer produced. Failing that, the last
+        /// completed task that is not the planner or the reviewer — their output is
+        /// about the work, not the work itself.
+        /// </summary>
+        private static string SelectFinalOutput(IReadOnlyList<TaskExecution> executions)
+        {
+            var completed = executions
+                .Where(e => e.Status == ExecutionStatus.Completed
+                            && e.TaskId != PlanningTaskId
+                            && e.Agent != AgentNames.Reviewer)
+                .ToList();
+
+            var writer = completed.LastOrDefault(e => e.Agent == AgentNames.Writer);
+
+            return writer?.Output
+                   ?? completed.LastOrDefault()?.Output
+                   ?? string.Empty;
+        }
+    }
+}

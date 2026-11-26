@@ -1,0 +1,180 @@
+# Agenvory AI
+
+Multi-agent AI orchestration platform. Specialized Claude-backed agents collaborate
+under a central orchestrator to research, analyze, write and execute business
+workflows.
+
+`Agenvory` is a working name, not a cleared trademark.
+
+## Requirements
+
+- .NET 10 SDK
+- Docker Desktop (for local PostgreSQL)
+- An Anthropic API key (from Milestone 2 on)
+
+## Getting started
+
+```powershell
+Copy-Item .env.example .env
+```
+
+```powershell
+dotnet build
+```
+
+```powershell
+dotnet test
+```
+
+```powershell
+dotnet run --project src/Agenvory.API
+```
+
+The API listens on `http://localhost:5080`. Check `GET /health` and
+`GET /api/v1/ping`.
+
+Local database:
+
+```powershell
+docker compose up -d postgres
+```
+
+## Layout
+
+```
+src/Agenvory.Domain            entities, enums - no outward dependencies
+src/Agenvory.Application       agent contracts, orchestration, use cases
+src/Agenvory.Infrastructure    Claude, PostgreSQL, MCP, external services
+src/Agenvory.API               REST API, SignalR
+src/Agenvory.Worker            background execution
+src/Agenvory.UnitTests         domain and application tests
+src/Agenvory.IntegrationTests  API and database tests
+frontend/                      Next.js dashboard (Milestone 10)
+docs/                          architecture, database, API
+```
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Database](docs/database.md)
+- [API](docs/api.md)
+- [CLAUDE.md](CLAUDE.md) — project instructions and milestone tracker
+
+## Trying the Claude integration
+
+Put your Anthropic API key in `.env` as `Claude__ApiKey`, then:
+
+```powershell
+dotnet run --project src/Agenvory.API
+```
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/ai/complete -H "Content-Type: application/json" -d '{\"message\":\"Say hello in five words.\"}'
+```
+
+The reply carries the content, the model that served it, token counts, an estimated
+cost, and flags for a refusal or a truncated answer. The API refuses to start without
+a key, so a misconfiguration is a boot error rather than a surprise 500 later.
+
+## The agents
+
+Seven specialized agents, listed at `GET /api/v1/agents`:
+
+| Agent | Does | May call |
+| ----- | ---- | -------- |
+| planner | Breaks a request into a dependency-ordered task plan | — |
+| researcher | Gathers facts and reports what is uncertain | web search, web fetch |
+| analyst | Compares options and quantifies trade-offs | database (read-only) |
+| developer | Writes and reviews code in a controlled workspace | sandboxed file read/write |
+| writer | Produces the finished report or proposal | — |
+| reviewer | Checks the deliverable and returns a verdict | — |
+| automation | Plans calls to approved external APIs | HTTP, email — approval required |
+
+Run one on its own:
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/agents/researcher/run -H "Content-Type: application/json" -d '{\"request\":\"Find five gym management platforms.\"}'
+```
+
+## Running the whole team
+
+One request, planned and executed across agents:
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/runs -H "Content-Type: application/json" -d '{\"message\":\"Compare five gym management platforms and write a strategy report.\"}'
+```
+
+The Planner breaks the request into tasks, the orchestrator validates the plan and runs
+it in dependency order (independent tasks in parallel), and the Reviewer checks the
+result. The response carries the deliverable, every agent execution, token counts and an
+estimated cost.
+
+To see the plan without paying for the run:
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/runs/plan -H "Content-Type: application/json" -d '{\"message\":\"Compare five gym management platforms.\"}'
+```
+
+Runs are synchronous for now; Milestone 8 moves them to the background Worker.
+
+## Database
+
+```powershell
+docker compose up -d postgres
+```
+
+```powershell
+dotnet ef database update --project src/Agenvory.Infrastructure --startup-project src/Agenvory.API
+```
+
+Runs, agent executions and token usage are persisted and readable:
+
+```powershell
+curl http://localhost:5080/api/v1/runs
+```
+
+```powershell
+curl http://localhost:5080/api/v1/usage
+```
+
+Every read is scoped to the caller's organization by a query filter in the data layer,
+so a run belonging to another tenant returns 404.
+
+The database tests use their own `agenvory_test` database, never the development one.
+They report as **skipped** when PostgreSQL is not running, so `dotnet test` works
+without Docker — but those tests then verify nothing. Start Postgres to run them.
+
+## Tools
+
+```powershell
+curl http://localhost:5080/api/v1/tools
+```
+
+Two tools today, both confined to a workspace sandbox:
+
+| Tool | Does | Used by |
+| ---- | ---- | ------- |
+| `file_read` | Reads a text file from the workspace | developer |
+| `file_write` | Writes a text file into the workspace | developer |
+
+Every call passes one gate, in this order: the calling agent's permission, then the
+tool's registration, then approval, then JSON Schema validation — and only then does
+anything run. All of it is written to `tool_executions`, refusals included.
+
+Paths are resolved by the filesystem and then checked for containment, so `..`,
+absolute paths and symlinks cannot reach outside the sandbox. Secret-looking names
+(`.env`, `*.pem`, `.git/`) are refused even inside it, for reads and writes alike.
+
+The sandbox directory comes from `Workspace__RootPath` and is created at startup.
+
+## Status
+
+Milestones 1-6 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+validated configuration and cost tracking, seven agents runnable individually, an
+orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
+loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
+data layer, and the Claude tool-use loop with per-agent permissions, schema validation
+and an audit trail. Milestone 7 is MCP — connecting external tool servers through the
+same gate.
+
+Secrets live in `.env` and environment variables only. Never commit an API key.

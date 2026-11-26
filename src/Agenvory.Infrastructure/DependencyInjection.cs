@@ -1,0 +1,131 @@
+using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
+using Agenvory.Infrastructure.AI;
+using Agenvory.Infrastructure.AI.Claude;
+using Agenvory.Infrastructure.Persistence;
+using Agenvory.Infrastructure.Repositories;
+using Agenvory.Infrastructure.Tools;
+using Anthropic;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace Agenvory.Infrastructure;
+
+/// <summary>
+/// The Infrastructure composition root. API and Worker call this; neither knows which
+/// concrete types satisfy the Application interfaces.
+/// </summary>
+public static class DependencyInjection
+{
+    /// <summary>
+    /// Configuration key for the PostgreSQL connection string.
+    /// </summary>
+    public const string ConnectionStringName = "Postgres";
+
+    public static IServiceCollection AddAgenvoryInfrastructure(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        services.AddClaudeProvider(configuration);
+        services.AddAgenvoryPersistence(configuration);
+        services.AddAgenvoryTools(configuration);
+
+        return services;
+    }
+
+    private static IServiceCollection AddClaudeProvider(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.AddOptions<ClaudeOptions>()
+            .Bind(configuration.GetSection(ClaudeOptions.SectionName))
+            .ValidateDataAnnotations()
+            // Fail at startup, not on the first user request, so a missing API key is
+            // a boot error instead of a 500 an hour later.
+            .ValidateOnStart();
+
+        services.AddSingleton(serviceProvider =>
+        {
+            var options = serviceProvider.GetRequiredService<IOptions<ClaudeOptions>>().Value;
+
+            return new AnthropicClient
+            {
+                ApiKey = options.ApiKey,
+                Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds),
+                MaxRetries = options.MaxRetries,
+            };
+        });
+
+        // Scoped, not singleton: the usage tracker it writes through now holds a
+        // database context.
+        services.AddScoped<IAIProvider, ClaudeProvider>();
+
+        return services;
+    }
+
+    private static IServiceCollection AddAgenvoryPersistence(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.Configure<TenantOptions>(configuration.GetSection(TenantOptions.SectionName));
+        services.AddScoped<ITenantContext, ConfiguredTenantContext>();
+
+        var connectionString = configuration.GetConnectionString(ConnectionStringName);
+
+        services.AddDbContext<AppDbContext>(options =>
+        {
+            // The migrations history table keeps EF Core's default name. The
+            // design-time factory and this registration must agree on it, or
+            // `dotnet ef database update` and the running application would read
+            // different histories and the app would try to re-apply every migration.
+            options.UseNpgsql(connectionString);
+
+            // Maps PascalCase names to snake_case tables and columns, matching
+            // docs/database.sql and ordinary PostgreSQL convention.
+            options.UseSnakeCaseNamingConvention();
+        });
+
+        services.AddScoped<IToolExecutionRecorder, DatabaseToolExecutionRecorder>();
+        services.AddScoped<IRunRepository, RunRepository>();
+        services.AddScoped<IUsageRepository, UsageRepository>();
+        services.AddScoped<IUsageTracker, DatabaseUsageTracker>();
+
+        return services;
+    }
+
+    private static IServiceCollection AddAgenvoryTools(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.AddOptions<ToolOptions>()
+            .Bind(configuration.GetSection(ToolOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        services.AddOptions<WorkspaceOptions>()
+            .Bind(configuration.GetSection(WorkspaceOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        services.AddSingleton<WorkspaceSandbox>();
+
+        // The tools themselves. Adding one here is the only registration needed —
+        // the registry builds its definitions from whatever is registered, and an
+        // agent reaches it only if its permission list names it.
+        services.AddSingleton<ITool, FileReadTool>();
+        services.AddSingleton<ITool, FileWriteTool>();
+
+        services.AddSingleton<IToolRegistry, ToolRegistry>();
+
+        // Scoped: the recorder it writes through holds a database context.
+        services.AddScoped<IToolExecutor, ToolExecutor>();
+
+        return services;
+    }
+}
+

@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Automation;
@@ -10,8 +11,11 @@ namespace Agenvory.Application.Agents.Automation;
 /// </summary>
 public sealed class AutomationAgent : ClaudeAgent
 {
-    public AutomationAgent(IAIProvider provider, ILogger<AutomationAgent> logger)
-        : base(provider, logger)
+    public AutomationAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<AutomationAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

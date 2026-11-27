@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Writer;
@@ -9,8 +10,11 @@ namespace Agenvory.Application.Agents.Writer;
 /// </summary>
 public sealed class WriterAgent : ClaudeAgent
 {
-    public WriterAgent(IAIProvider provider, ILogger<WriterAgent> logger)
-        : base(provider, logger)
+    public WriterAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<WriterAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

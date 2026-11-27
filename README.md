@@ -167,14 +167,33 @@ absolute paths and symlinks cannot reach outside the sandbox. Secret-looking nam
 
 The sandbox directory comes from `Workspace__RootPath` and is created at startup.
 
+## MCP servers
+
+Off by default. Point the application at an MCP server and its tools join the catalogue
+as `mcp__{server}__{tool}`, going through the same permission, schema and audit gate as
+a built-in tool.
+
+```powershell
+curl http://localhost:5080/api/v1/mcp
+```
+
+Two settings per server, and they are not the same thing: `AllowedTools` controls what
+appears in the catalogue, `GrantTo` controls which agents may actually call it. A newly
+connected server is visible and unreachable until `GrantTo` names an agent. See
+`.env.example` for a worked stdio and HTTP example.
+
+A server that fails to connect is skipped, logged, and reported by the endpoint — the
+application still starts, and the other servers still work.
+
 ## Status
 
-Milestones 1-6 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+Milestones 1-7 of 12 complete: the Clean Architecture skeleton, a Claude provider with
 validated configuration and cost tracking, seven agents runnable individually, an
 orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
 loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
 data layer, and the Claude tool-use loop with per-agent permissions, schema validation
-and an audit trail. Milestone 7 is MCP — connecting external tool servers through the
-same gate.
+an audit trail, and MCP integrations that bring external tool servers through that same
+gate. Milestone 8 is background workers — moving runs onto a durable queue so the API
+accepts a request and returns a run id immediately.
 
 Secrets live in `.env` and environment variables only. Never commit an API key.

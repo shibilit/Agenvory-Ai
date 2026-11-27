@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using Agenvory.API.Contracts;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Agenvory.Infrastructure.AI.Claude;
 using Microsoft.Extensions.Options;
 
@@ -18,9 +19,12 @@ public static class AgentEndpoints
 
         var group = routes.MapGroup("/api/v1/agents").WithTags("Agents");
 
-        group.MapGet("/", (IAgentRegistry registry, IOptions<ClaudeOptions> claudeOptions) =>
+        group.MapGet("/", (
+            IAgentRegistry registry,
+            IAgentToolPolicy toolPolicy,
+            IOptions<ClaudeOptions> claudeOptions) =>
             Results.Ok(registry.Definitions
-                .Select(definition => ToSummary(definition, claudeOptions.Value))
+                .Select(definition => ToSummary(definition, toolPolicy, claudeOptions.Value))
                 .ToList()))
         .WithName("ListAgents")
         .WithSummary("Lists the built-in agents with their tool permissions and limits.");
@@ -28,6 +32,7 @@ public static class AgentEndpoints
         group.MapGet("/{name}", (
             string name,
             IAgentRegistry registry,
+            IAgentToolPolicy toolPolicy,
             IOptions<ClaudeOptions> claudeOptions) =>
         {
             if (!registry.TryGet(name, out var agent) || agent is null)
@@ -35,7 +40,7 @@ public static class AgentEndpoints
                 return UnknownAgent(name, registry);
             }
 
-            return Results.Ok(ToSummary(agent.Definition, claudeOptions.Value));
+            return Results.Ok(ToSummary(agent.Definition, toolPolicy, claudeOptions.Value));
         })
         .WithName("GetAgent")
         .WithSummary("Describes one agent.");
@@ -114,12 +119,25 @@ public static class AgentEndpoints
         return routes;
     }
 
-    private static AgentSummary ToSummary(AgentDefinition definition, ClaudeOptions options) =>
+    /// <summary>
+    /// Describes an agent as it actually is at run time.
+    /// </summary>
+    /// <remarks>
+    /// AllowedTools reports the EFFECTIVE permission set — what the agent declares plus
+    /// anything configuration grants it — resolved through the same policy the agent
+    /// itself uses. Reporting only the declared list would make this endpoint lie: an
+    /// agent granted a dozen MCP tools would appear to have two, and this is the
+    /// endpoint someone would audit permissions with.
+    /// </remarks>
+    private static AgentSummary ToSummary(
+        AgentDefinition definition,
+        IAgentToolPolicy toolPolicy,
+        ClaudeOptions options) =>
         new(
             Name: definition.Name,
             Role: definition.Role,
             Description: definition.Description,
-            AllowedTools: definition.AllowedTools,
+            AllowedTools: toolPolicy.Resolve(definition.Name, definition.AllowedTools),
             // Null on the definition means "use the configured default", so the listing
             // shows what would actually be sent rather than a blank.
             Model: definition.Model ?? options.Model,

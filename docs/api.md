@@ -3,7 +3,7 @@
 Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
 validation on input, a consistent error shape and correct HTTP status codes.
 
-## Live today (Milestones 1-6)
+## Live today (Milestones 1-7)
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
@@ -20,6 +20,7 @@ validation on input, a consistent error shape and correct HTTP status codes.
 | GET | `/api/v1/runs/{id}/executions` | What each agent did, in order |
 | GET | `/api/v1/usage` | Token and estimated-cost totals by model |
 | GET | `/api/v1/tools` | The registered tools and their input schemas |
+| GET | `/api/v1/mcp` | Configured MCP servers, their tools and who may use them |
 
 OpenAPI document in development: `/openapi/v1.json`.
 
@@ -370,3 +371,39 @@ skipped rather than failing the run — the agent simply is not offered it.
 Tool calls are not exposed as an endpoint: they happen inside an agent turn. Every
 call, including a refused one, is written to `tool_executions` with its input, its
 result, whether it was denied, and how long it took.
+
+### GET /api/v1/mcp
+
+Which MCP servers are configured, which connected, and who may use their tools.
+
+```json
+{
+  "enabled": true,
+  "configuredServers": 2,
+  "connectedServers": 1,
+  "tools": 3,
+  "servers": [
+    {
+      "name": "files",
+      "connected": true,
+      "problem": null,
+      "tools": ["mcp__files__read_file", "mcp__files__list_directory"],
+      "grantedTo": ["developer"]
+    },
+    {
+      "name": "search",
+      "connected": false,
+      "problem": "Did not connect within 30s.",
+      "tools": [],
+      "grantedTo": ["researcher"]
+    }
+  ]
+}
+```
+
+A server that failed to connect is reported rather than hidden. An agent granted its
+tools would otherwise look mysteriously incapable, with the reason buried in a startup
+log.
+
+`grantedTo` is the permission; appearing in `tools` is only exposure. No agent can call
+an MCP tool until a grant names it.

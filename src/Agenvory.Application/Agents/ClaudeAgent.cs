@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Agenvory.Application.Exceptions;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents;
@@ -35,11 +36,13 @@ public abstract class ClaudeAgent : IAgent
         """;
 
     private readonly IAIProvider _provider;
+    private readonly IAgentToolPolicy _toolPolicy;
     private readonly ILogger _logger;
 
-    protected ClaudeAgent(IAIProvider provider, ILogger logger)
+    protected ClaudeAgent(IAIProvider provider, IAgentToolPolicy toolPolicy, ILogger logger)
     {
         _provider = provider;
+        _toolPolicy = toolPolicy;
         _logger = logger;
     }
 
@@ -77,9 +80,10 @@ public abstract class ClaudeAgent : IAgent
                     MaxTokens: Definition.MaxTokens,
                     RunId: context.RunId,
                     AgentName: Name,
-                    // The agent's own permission list. The executor checks the same
-                    // list again before running anything.
-                    AllowedTools: Definition.AllowedTools),
+                    // What this agent declares, plus anything configuration grants it
+                    // — MCP tools, for instance, which no agent can hardcode. The
+                    // executor checks the same list again before running anything.
+                    AllowedTools: _toolPolicy.Resolve(Name, Definition.AllowedTools)),
                 linked.Token);
 
             stopwatch.Stop();

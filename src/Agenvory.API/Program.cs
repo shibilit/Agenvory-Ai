@@ -30,6 +30,11 @@ var app = builder.Build();
 // exists and is visible to whoever is running this.
 app.Services.GetRequiredService<WorkspaceSandbox>().EnsureRootExists();
 
+// Connect the configured MCP servers before serving requests, so the tool catalogue is
+// complete when the first agent runs. A server that will not start is logged and
+// skipped; GET /api/v1/mcp reports what happened.
+await app.Services.InitializeAgenvoryMcpAsync();
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
@@ -59,6 +64,9 @@ app.MapUsageEndpoints();
 
 // Milestone 6: the tool catalogue.
 app.MapToolEndpoints();
+
+// Milestone 7: which MCP servers are connected and who may use their tools.
+app.MapMcpEndpoints();
 
 // Milestone 2: proves the Claude provider end to end. Agent and run endpoints, which
 // are asynchronous and return a run id, arrive with the orchestrator.

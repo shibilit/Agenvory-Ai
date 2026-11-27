@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Reviewer;
@@ -17,8 +18,11 @@ public sealed class ReviewerAgent : ClaudeAgent
     /// <summary>Verdict token meaning another revision round is warranted.</summary>
     public const string ReviseVerdict = "REVISE";
 
-    public ReviewerAgent(IAIProvider provider, ILogger<ReviewerAgent> logger)
-        : base(provider, logger)
+    public ReviewerAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<ReviewerAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

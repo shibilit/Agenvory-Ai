@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Planner;
@@ -9,8 +10,11 @@ namespace Agenvory.Application.Agents.Planner;
 /// </summary>
 public sealed class PlannerAgent : ClaudeAgent
 {
-    public PlannerAgent(IAIProvider provider, ILogger<PlannerAgent> logger)
-        : base(provider, logger)
+    public PlannerAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<PlannerAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

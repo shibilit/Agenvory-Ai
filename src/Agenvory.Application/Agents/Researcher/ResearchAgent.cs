@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Researcher;
@@ -10,8 +11,11 @@ namespace Agenvory.Application.Agents.Researcher;
 /// </summary>
 public sealed class ResearchAgent : ClaudeAgent
 {
-    public ResearchAgent(IAIProvider provider, ILogger<ResearchAgent> logger)
-        : base(provider, logger)
+    public ResearchAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<ResearchAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

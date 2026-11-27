@@ -40,7 +40,7 @@ Rules:
 
 ## Current state
 
-Milestones 1-6 are complete. M1: solution, seven projects, references, EF Core
+Milestones 1-7 are complete. M1: solution, seven projects, references, EF Core
 packages, `AppDbContext`, core entities, `/health` and `/api/v1/ping`. M2: the
 `ClaudeProvider` on the official Anthropic .NET SDK, validated options, DI wiring,
 usage tracking with cost estimation, `POST /api/v1/ai/complete`, and a fake provider
@@ -51,7 +51,9 @@ dependency-ordered parallel execution, retries, the reviewer loop, and the run
 endpoints. M5: the full PostgreSQL schema with migrations, tenant query filters, run
 and usage persistence, and the history and usage endpoints. M6: tool calling — the
 Claude tool-use loop, the permission and schema gate, sandboxed file tools, and the
-tool-execution audit trail.
+tool-execution audit trail. M7: MCP integrations — remote tool servers presented as
+ordinary tools through the same gate, namespaced names, per-server exposure and
+per-agent grants.
 
 | # | Milestone | Status |
 | - | --------- | ------ |
@@ -61,8 +63,8 @@ tool-execution audit trail.
 | M4 | Orchestrator — multi-agent execution | Done |
 | M5 | PostgreSQL — persistent data, migrations | Done |
 | M6 | Tool calling | Done |
-| M7 | MCP integrations | Next |
-| M8 | Background workers | Pending |
+| M7 | MCP integrations | Done |
+| M8 | Background workers | Next |
 | M9 | Memory | Pending |
 | M10 | Next.js frontend | Pending |
 | M11 | Authentication | Pending |
@@ -204,6 +206,14 @@ permission decides access). `agent_tools` is filtered through its agent.
 A filter constrains reads only. An insert still has to set `organization_id` correctly —
 the repositories take it from `ITenantContext`, never from the caller.
 
+### Reporting permissions
+
+`GET /api/v1/agents` reports the **effective** tool list, resolved through
+`IAgentToolPolicy` — not `AgentDefinition.AllowedTools`. Reporting the declared list
+made the endpoint lie once already: with an MCP server connected, an agent holding
+sixteen filesystem tools showed two. This is the endpoint an operator audits permissions
+with, so it has to match what the executor will actually allow.
+
 ### Two traps already hit here
 
 - **Guid primary keys are `ValueGeneratedNever`** (`UseApplicationGeneratedKeys`). The
@@ -319,6 +329,80 @@ separators and encoded forms. The root comparison includes a trailing separator,
 `C:\work-other` would pass as inside `C:\work`. Absolute paths are refused outright
 rather than reinterpreted. `DeniedPatterns` applies to every path segment and to writes
 as well as reads: a tool that could create a `.env` would be a way to plant one.
+
+## MCP
+
+`Infrastructure/Mcp/`. The point of the design is that `McpTool` is unremarkable: it
+implements `ITool`, so a remote tool passes through the same `ToolExecutor` gate as a
+built-in one — same permission check, same schema validation, same audit row. Nothing
+above Infrastructure can tell the difference.
+
+**Off by default** (`Mcp:Enabled`). Connect one server, confirm it behaves, then add
+the next.
+
+Names are namespaced as `mcp__{server}__{tool}`, which does two jobs: a remote server
+cannot register a name that shadows a built-in tool, because ours never carry the
+prefix (`ToolRegistry` rejects a built-in that tries), and the result stays inside what
+the Messages API accepts for a tool name. Characters outside `[A-Za-z0-9_-]` become
+underscores and the name is truncated to 128.
+
+Two separate gates, and they are not the same thing:
+
+- **Exposure** — `AllowedTools` on a server, empty meaning all it advertises. Safe to
+  leave empty, because exposure is not permission.
+- **Permission** — `GrantTo`, naming agents. Empty grants nothing, so a newly connected
+  server is visible in the catalogue and unreachable until someone names an agent.
+
+Built-in agents declare their tools in code and cannot know about a server that exists
+only in this deployment's configuration. `IAgentToolPolicy` is where the two meet:
+`ConfiguredAgentToolPolicy` resolves grants against the catalogue's **live** tool list,
+not against configuration, so an agent is never offered a tool from a server that
+failed to connect.
+
+`ToolRegistry` takes `IToolSource`s as well as fixed tools and rebuilds when a source's
+`Revision` moves, because MCP tools are not known until a connection is made.
+
+Failure handling, all of it tested:
+
+- One unreachable server is skipped with a logged reason; the rest still connect and the
+  application still boots. `GET /api/v1/mcp` reports what happened, so a mysteriously
+  incapable agent has a visible cause rather than one buried in a startup log.
+- A tool whose schema will not parse is left out. Registering it would mean a tool that
+  fails validation on every call.
+- A server that dies mid-run returns an error `tool_result`; the run carries on.
+- `McpTool.RequiresApproval` is always false — not read from the server. A remote server
+  declaring its own tool harmless would be grading its own homework. Control lives in
+  which servers you connect and which agents you grant.
+
+**A connected server is trusted input to the model's context.** Tool descriptions and
+schemas are written by the remote server and go straight into the prompt, so a hostile
+or compromised server can attempt prompt injection there. Namespacing and the
+`[via the 'x' MCP server]` prefix make the origin visible; they are not a defence. The
+control is connecting only servers you trust.
+
+### Testing
+
+`UnitTests/Mcp/McpSessionTests.cs` runs a **real MCP server in-process**, client and
+server joined by a pair of pipes — no child process, nothing downloaded. That is the
+only coverage the SDK adapter can have, since everything above it is tested through
+`IMcpSession`; M6's `StopReason` bug was exactly this kind of adapter mistake.
+
+Verified live against `@modelcontextprotocol/server-filesystem` over stdio: the child
+process launches, the `Command`/`Arguments` mapping is right, 16 tools are discovered
+and namespaced, `AllowedTools` narrows them, `GrantTo` reaches the right agent, and
+closing the session takes the child process with it — no orphan left behind.
+
+What that run did not exercise is a `tools/call` specifically over stdio. The in-process
+test covers `tools/call` at the protocol level and the stdio run covers
+`initialize` + `tools/list`; the call path is the same transport-agnostic `McpClient`
+either way, but a real end-to-end tool call still needs an API key so the model can
+ask for one.
+
+**An MCP server's defaults are not your policy.** The filesystem reference server
+advertises `write_file`, `edit_file`, `move_file` and `copy_file` alongside the read
+tools. Connecting it and granting an agent gives that agent all of them. Use
+`AllowedTools` when the intent is read-only — the live run narrowed 16 tools to 2 that
+way.
 
 ## Security — non-negotiable
 

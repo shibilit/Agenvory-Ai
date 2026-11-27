@@ -2,6 +2,7 @@ using Agenvory.Application.Interfaces;
 using Agenvory.Application.Tools;
 using Agenvory.Infrastructure.AI;
 using Agenvory.Infrastructure.AI.Claude;
+using Agenvory.Infrastructure.Mcp;
 using Agenvory.Infrastructure.Persistence;
 using Agenvory.Infrastructure.Repositories;
 using Agenvory.Infrastructure.Tools;
@@ -120,12 +121,54 @@ public static class DependencyInjection
         services.AddSingleton<ITool, FileReadTool>();
         services.AddSingleton<ITool, FileWriteTool>();
 
+        services.AddAgenvoryMcp(configuration);
+
         services.AddSingleton<IToolRegistry, ToolRegistry>();
 
         // Scoped: the recorder it writes through holds a database context.
         services.AddScoped<IToolExecutor, ToolExecutor>();
 
         return services;
+    }
+
+    private static IServiceCollection AddAgenvoryMcp(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.AddOptions<McpOptions>()
+            .Bind(configuration.GetSection(McpOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        // One catalogue, registered as itself and as a tool source: the registry picks
+        // up its tools once InitializeAsync has connected the servers.
+        services.AddSingleton<McpToolCatalog>();
+        services.AddSingleton<IToolSource>(
+            provider => provider.GetRequiredService<McpToolCatalog>());
+
+        // Replaces Application's declared-tools-only default, so a configured grant can
+        // reach an agent that has no way to name an MCP tool in code.
+        services.AddSingleton<IAgentToolPolicy, ConfiguredAgentToolPolicy>();
+
+        return services;
+    }
+
+    /// <summary>
+    /// Connects the configured MCP servers. Call this once at startup, before serving
+    /// requests, so the tool catalogue is complete when the first agent runs.
+    /// </summary>
+    /// <remarks>
+    /// Separate from registration because connecting is asynchronous and can fail. A
+    /// server that will not start is logged and skipped; the application still boots,
+    /// and <c>GET /api/v1/mcp</c> reports what happened.
+    /// </remarks>
+    public static Task InitializeAgenvoryMcpAsync(
+        this IServiceProvider services,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        return services.GetRequiredService<McpToolCatalog>().InitializeAsync(cancellationToken);
     }
 }
 

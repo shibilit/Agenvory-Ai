@@ -1,4 +1,5 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Microsoft.Extensions.Logging;
 
 namespace Agenvory.Application.Agents.Developer;
@@ -10,8 +11,11 @@ namespace Agenvory.Application.Agents.Developer;
 /// </summary>
 public sealed class DeveloperAgent : ClaudeAgent
 {
-    public DeveloperAgent(IAIProvider provider, ILogger<DeveloperAgent> logger)
-        : base(provider, logger)
+    public DeveloperAgent(
+        IAIProvider provider,
+        IAgentToolPolicy toolPolicy,
+        ILogger<DeveloperAgent> logger)
+        : base(provider, toolPolicy, logger)
     {
     }
 

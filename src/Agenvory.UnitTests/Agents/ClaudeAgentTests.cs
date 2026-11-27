@@ -1,6 +1,7 @@
 using Agenvory.Application.Agents;
 using Agenvory.Application.Exceptions;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Agenvory.UnitTests.Fakes;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -14,7 +15,7 @@ public class ClaudeAgentTests
     private sealed class TestAgent : ClaudeAgent
     {
         public TestAgent(IAIProvider provider, AgentDefinition definition)
-            : base(provider, NullLogger<TestAgent>.Instance) => Definition = definition;
+            : base(provider, new DeclaredToolsOnlyPolicy(), NullLogger<TestAgent>.Instance) => Definition = definition;
 
         public override AgentDefinition Definition { get; }
     }

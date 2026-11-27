@@ -7,9 +7,11 @@ using Agenvory.Application.Agents.Researcher;
 using Agenvory.Application.Agents.Reviewer;
 using Agenvory.Application.Agents.Writer;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Tools;
 using Agenvory.Application.Orchestration;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Agenvory.Application;
 
@@ -42,6 +44,10 @@ public static class DependencyInjection
         {
             orchestratorOptions.Bind(configuration.GetSection(OrchestratorOptions.SectionName));
         }
+
+        // Replaced by Infrastructure when MCP configuration is present, so an agent
+        // declaring only built-in tools behaves identically either way.
+        services.TryAddSingleton<IAgentToolPolicy, DeclaredToolsOnlyPolicy>();
 
         services.AddScoped<TaskPlanValidator>();
         services.AddScoped<IAgentOrchestrator, AgentOrchestrator>();

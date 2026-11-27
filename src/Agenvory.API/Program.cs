@@ -7,6 +7,7 @@ using Agenvory.Application.Exceptions;
 using Agenvory.Application.Interfaces;
 using Agenvory.Infrastructure;
 using Agenvory.Infrastructure.AI.Claude;
+using Agenvory.Infrastructure.Configuration;
 using Agenvory.Infrastructure.Tools;
 
 var builder = WebApplication.CreateBuilder(args);

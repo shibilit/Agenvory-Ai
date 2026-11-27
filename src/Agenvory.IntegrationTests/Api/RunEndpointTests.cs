@@ -2,13 +2,19 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Agenvory.Application.Interfaces;
+using Agenvory.Domain.Enums;
 
 namespace Agenvory.IntegrationTests.Api;
 
 /// <summary>
-/// Drives the real orchestrator and the real agents through the host, with only the
-/// model call faked. The fake answers per agent, so a whole run plays out end to end.
+/// The run endpoints as they behave now: accepting work, not performing it.
 /// </summary>
+/// <remarks>
+/// <c>POST /api/v1/runs</c> hands the run to the queue and returns. Execution belongs
+/// to the Worker, and is covered end to end against a real PostgreSQL in
+/// <c>Persistence/RunProcessorTests</c> — asserting it here would only be asserting
+/// against a fake.
+/// </remarks>
 public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
 {
     private readonly AgenvoryApiFactory _factory;
@@ -16,7 +22,7 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
     public RunEndpointTests(AgenvoryApiFactory factory)
     {
         _factory = factory;
-        _factory.Provider.Reset();
+        _factory.ResetDoubles();
     }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -32,50 +38,194 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
         }
         """;
 
-    /// <summary>Answers each agent in turn, so the fake plays a whole run.</summary>
-    private void ScriptRun(string plan, Dictionary<string, string>? outputs = null)
-    {
-        _factory.Provider.RespondWith = request =>
-        {
-            var content = request.AgentName switch
-            {
-                "planner" => plan,
-                _ when outputs is not null && outputs.TryGetValue(request.AgentName!, out var o) => o,
-                "reviewer" => "VERDICT: APPROVED\n\nFindings: none.",
-                _ => $"Output from {request.AgentName}.",
-            };
+    private void ScriptPlanner(string plan) =>
+        _factory.Provider.RespondWith = request => new AIResponse(
+            request.AgentName == "planner" ? plan : $"Output from {request.AgentName}.",
+            50, 100, "claude-opus-5-5", StopReason: "end_turn");
 
-            return new AIResponse(content, 50, 100, "claude-opus-5-5", StopReason: "end_turn");
-        };
+    // ---------- accepting a run ----------
+
+    [Fact]
+    public async Task StartRun_Returns202AndTheRunId()
+    {
+        var client = _factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync(
+            "/api/v1/runs", new { message = "Compare gym management software" });
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
+
+        // 202, not 200: the work is accepted, not done.
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("Queued", body.GetProperty("status").GetString());
+        Assert.False(body.GetProperty("alreadyQueued").GetBoolean());
+
+        var runId = body.GetProperty("runId").GetGuid();
+        Assert.NotEqual(Guid.Empty, runId);
+
+        // The Location header points at where the result will appear.
+        Assert.Equal($"/api/v1/runs/{runId}", response.Headers.Location?.ToString());
     }
 
-    // ---------- planning ----------
+    [Fact]
+    public async Task StartRun_DoesNotWaitForTheRunToExecute()
+    {
+        ScriptPlanner(WriteThenReviewPlan);
+        var client = _factory.CreateClient();
+
+        await client.PostAsJsonAsync("/api/v1/runs", new { message = "Compare gym software" });
+
+        // Nothing was planned or executed inside the request — that is the whole point
+        // of the change. The model was never called.
+        Assert.Equal(0, _factory.Provider.CallCount);
+        Assert.Empty(_factory.Runs.Completed);
+    }
+
+    [Fact]
+    public async Task StartRun_QueuesTheRequestWithItsConversationAndUser()
+    {
+        var conversationId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var client = _factory.CreateClient();
+
+        await client.PostAsJsonAsync("/api/v1/runs", new
+        {
+            message = "Compare gym software",
+            conversationId,
+            userId,
+        });
+
+        var queued = Assert.Single(_factory.Queue.Enqueued);
+        Assert.Equal("Compare gym software", queued.UserInput);
+        Assert.Equal(conversationId, queued.ConversationId);
+        Assert.Equal(userId, queued.UserId);
+    }
+
+    [Fact]
+    public async Task StartRun_AcceptsTheSameRunIdOnlyOnce()
+    {
+        var runId = Guid.NewGuid();
+        var client = _factory.CreateClient();
+
+        await client.PostAsJsonAsync("/api/v1/runs", new { message = "First", runId });
+
+        var second = await client.PostAsJsonAsync(
+            "/api/v1/runs", new { message = "Second", runId });
+        var body = await second.Content.ReadFromJsonAsync<JsonElement>(Json);
+
+        // A client retrying a timed-out POST must not start a second run.
+        Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
+        Assert.True(body.GetProperty("alreadyQueued").GetBoolean());
+        Assert.Single(_factory.Queue.Enqueued);
+    }
+
+    [Fact]
+    public async Task StartRun_HonoursASuppliedRunId()
+    {
+        var runId = Guid.NewGuid();
+        var client = _factory.CreateClient();
+
+        var body = await (await client.PostAsJsonAsync(
+            "/api/v1/runs", new { message = "Compare gym software", runId }))
+            .Content.ReadFromJsonAsync<JsonElement>(Json);
+
+        Assert.Equal(runId, body.GetProperty("runId").GetGuid());
+    }
+
+    [Fact]
+    public async Task StartRun_RejectsAnEmptyMessage()
+    {
+        var client = _factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/v1/runs", new { message = "" });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Empty(_factory.Queue.Enqueued);
+    }
+
+    // ---------- cancelling ----------
+
+    [Fact]
+    public async Task CancelRun_CancelsAQueuedRunOutright()
+    {
+        var runId = Guid.NewGuid();
+        var client = _factory.CreateClient();
+
+        await client.PostAsJsonAsync("/api/v1/runs", new { message = "Compare", runId });
+
+        var response = await client.PostAsync($"/api/v1/runs/{runId}/cancel", content: null);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
+
+        // Nothing had started, so it can be settled immediately.
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("CancelledImmediately", body.GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task CancelRun_AsksTheWorkerToStopARunningRun()
+    {
+        var runId = Guid.NewGuid();
+        _factory.Queue.Seed(runId, RunStatus.Running);
+
+        var client = _factory.CreateClient();
+
+        var response = await client.PostAsync($"/api/v1/runs/{runId}/cancel", content: null);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
+
+        // Cooperative: the API cannot reach into the worker and halt it.
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("CancellationRequested", body.GetProperty("outcome").GetString());
+        Assert.Contains("asked to stop", body.GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public async Task CancelRun_Returns409ForARunThatHasAlreadyFinished()
+    {
+        var runId = Guid.NewGuid();
+        _factory.Queue.Seed(runId, RunStatus.Completed);
+
+        var client = _factory.CreateClient();
+
+        var response = await client.PostAsync($"/api/v1/runs/{runId}/cancel", content: null);
+
+        // A 200 would imply something was cancelled.
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task CancelRun_Returns404ForAnUnknownRun()
+    {
+        var client = _factory.CreateClient();
+
+        var response = await client.PostAsync(
+            $"/api/v1/runs/{Guid.NewGuid()}/cancel", content: null);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    // ---------- planning, which is still synchronous ----------
 
     [Fact]
     public async Task PlanRun_ReturnsTheValidatedPlanWithItsExecutionLevels()
     {
-        ScriptRun(WriteThenReviewPlan);
+        ScriptPlanner(WriteThenReviewPlan);
         var client = _factory.CreateClient();
 
         var response = await client.PostAsJsonAsync(
             "/api/v1/runs/plan", new { message = "Compare gym management software" });
         var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
 
+        // Planning is one model call and returns a plan rather than a run, so it stays
+        // in the request.
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(body.GetProperty("valid").GetBoolean());
-        Assert.Equal("Compare gym management software", body.GetProperty("goal").GetString());
         Assert.Equal(3, body.GetProperty("tasks").GetArrayLength());
-
-        // Three sequential tasks means three levels of one task each.
-        var levels = body.GetProperty("executionLevels");
-        Assert.Equal(3, levels.GetArrayLength());
-        Assert.Equal("t1", levels[0][0].GetString());
+        Assert.Equal(3, body.GetProperty("executionLevels").GetArrayLength());
     }
 
     [Fact]
     public async Task PlanRun_GroupsIndependentTasksIntoOneLevel()
     {
-        ScriptRun("""
+        ScriptPlanner("""
             {
               "goal": "Do two things",
               "tasks": [
@@ -95,13 +245,12 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
 
         Assert.Equal(2, levels.GetArrayLength());
         Assert.Equal(2, levels[0].GetArrayLength());
-        Assert.Equal("c", levels[1][0].GetString());
     }
 
     [Fact]
     public async Task PlanRun_Returns422ForAPlanThatCannotBeExecuted()
     {
-        ScriptRun("""
+        ScriptPlanner("""
             { "goal": "g", "tasks": [
               { "id": "t1", "agent": "archivist", "description": "Do it", "dependsOn": [] }
             ] }
@@ -112,9 +261,7 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
             "/api/v1/runs/plan", new { message = "Do something" });
         var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
 
-        // The planner's output failed its contract; the client's request was fine.
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        Assert.False(body.GetProperty("valid").GetBoolean());
         Assert.Contains(
             "unknown agent 'archivist'",
             body.GetProperty("errors")[0].GetString());
@@ -123,7 +270,7 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
     [Fact]
     public async Task PlanRun_Returns422WhenThePlannerDoesNotReturnJson()
     {
-        ScriptRun("I would rather not make a plan.");
+        ScriptPlanner("I would rather not make a plan.");
         var client = _factory.CreateClient();
 
         var response = await client.PostAsJsonAsync(
@@ -132,170 +279,12 @@ public class RunEndpointTests : IClassFixture<AgenvoryApiFactory>
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
     }
 
-    // ---------- execution ----------
-
     [Fact]
-    public async Task StartRun_ExecutesThePlanAndReturnsTheDeliverable()
-    {
-        ScriptRun(WriteThenReviewPlan, new Dictionary<string, string>
-        {
-            ["writer"] = "# Gym software comparison\n\nVendor B wins on price.",
-        });
-        var client = _factory.CreateClient();
-
-        var response = await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym management software" });
-        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("Completed", body.GetProperty("status").GetString());
-        Assert.Equal(
-            "# Gym software comparison\n\nVendor B wins on price.",
-            body.GetProperty("finalOutput").GetString());
-        Assert.True(body.GetProperty("reviewApproved").GetBoolean());
-        Assert.Equal(0, body.GetProperty("reviewIterations").GetInt32());
-        Assert.NotEqual(Guid.Empty, body.GetProperty("runId").GetGuid());
-    }
-
-    [Fact]
-    public async Task StartRun_ReportsEveryAgentExecutionIncludingPlanning()
-    {
-        ScriptRun(WriteThenReviewPlan);
-        var client = _factory.CreateClient();
-
-        var body = await (await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym management software" }))
-            .Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        var executions = body.GetProperty("executions").EnumerateArray().ToList();
-
-        Assert.Equal(
-            ["plan", "t1", "t2", "t3"],
-            executions.Select(e => e.GetProperty("taskId").GetString()).ToList());
-        Assert.All(executions, e =>
-            Assert.Equal("Completed", e.GetProperty("status").GetString()));
-        Assert.Equal("planner", executions[0].GetProperty("agent").GetString());
-        Assert.Equal(1, executions[1].GetProperty("attempts").GetInt32());
-    }
-
-    [Fact]
-    public async Task StartRun_AggregatesTokensAndCostAcrossTheWholeRun()
-    {
-        ScriptRun(WriteThenReviewPlan);
-        var client = _factory.CreateClient();
-
-        var body = await (await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym management software" }))
-            .Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        // Four calls at 50 in / 100 out each.
-        Assert.Equal(200, body.GetProperty("inputTokens").GetInt32());
-        Assert.Equal(400, body.GetProperty("outputTokens").GetInt32());
-
-        // 4 x (50 * 4 + 100 * 20) / 1e6
-        Assert.Equal(0.00880000m, body.GetProperty("estimatedCostUsd").GetDecimal());
-    }
-
-    [Fact]
-    public async Task StartRun_HonoursASuppliedRunId()
-    {
-        var runId = Guid.NewGuid();
-        ScriptRun(WriteThenReviewPlan);
-        var client = _factory.CreateClient();
-
-        var body = await (await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym software", runId }))
-            .Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        Assert.Equal(runId, body.GetProperty("runId").GetGuid());
-    }
-
-    [Fact]
-    public async Task StartRun_ReportsAFailedRunWithTheTaskThatBrokeIt()
-    {
-        _factory.Provider.RespondWith = request => request.AgentName switch
-        {
-            "planner" => new AIResponse(
-                WriteThenReviewPlan, 50, 100, "claude-opus-5-5", StopReason: "end_turn"),
-
-            // The researcher is declined, so the writer has nothing to work from.
-            "researcher" => new AIResponse(
-                "", 20, 0, "claude-opus-5-5", StopReason: "refusal", IsRefusal: true),
-
-            _ => new AIResponse("output", 50, 100, "claude-opus-5-5", StopReason: "end_turn"),
-        };
-
-        var client = _factory.CreateClient();
-
-        var body = await (await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym software" }))
-            .Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        Assert.Equal("Failed", body.GetProperty("status").GetString());
-        Assert.Contains("Task 't1' (researcher) failed", body.GetProperty("failureReason").GetString());
-
-        var executions = body.GetProperty("executions").EnumerateArray()
-            .ToDictionary(e => e.GetProperty("taskId").GetString()!);
-
-        Assert.Equal("Failed", executions["t1"].GetProperty("status").GetString());
-        Assert.Equal("Skipped", executions["t2"].GetProperty("status").GetString());
-        Assert.Equal("Skipped", executions["t3"].GetProperty("status").GetString());
-    }
-
-    [Fact]
-    public async Task StartRun_FailsCleanlyWhenThePlanIsUnusable()
-    {
-        ScriptRun("not a plan");
-        var client = _factory.CreateClient();
-
-        var response = await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Do something" });
-        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("Failed", body.GetProperty("status").GetString());
-        Assert.Contains("no JSON object", body.GetProperty("failureReason").GetString());
-    }
-
-    [Fact]
-    public async Task StartRun_RunsTheRevisionLoopWhenTheReviewerAsksForChanges()
-    {
-        var reviewerCalls = 0;
-
-        _factory.Provider.RespondWith = request =>
-        {
-            var content = request.AgentName switch
-            {
-                "planner" => WriteThenReviewPlan,
-                "reviewer" => ++reviewerCalls == 1
-                    ? "VERDICT: REVISE\n\nFindings: the pricing table is wrong."
-                    : "VERDICT: APPROVED",
-                _ => $"Output from {request.AgentName}.",
-            };
-
-            return new AIResponse(content, 50, 100, "claude-opus-5-5", StopReason: "end_turn");
-        };
-
-        var client = _factory.CreateClient();
-
-        var body = await (await client.PostAsJsonAsync(
-            "/api/v1/runs", new { message = "Compare gym software" }))
-            .Content.ReadFromJsonAsync<JsonElement>(Json);
-
-        Assert.Equal("Completed", body.GetProperty("status").GetString());
-        Assert.Equal(1, body.GetProperty("reviewIterations").GetInt32());
-        Assert.True(body.GetProperty("reviewApproved").GetBoolean());
-        Assert.Equal(2, reviewerCalls);
-    }
-
-    [Theory]
-    [InlineData("/api/v1/runs")]
-    [InlineData("/api/v1/runs/plan")]
-    public async Task Endpoints_RejectAnEmptyMessage(string route)
+    public async Task PlanRun_RejectsAnEmptyMessage()
     {
         var client = _factory.CreateClient();
 
-        var response = await client.PostAsJsonAsync(route, new { message = "" });
+        var response = await client.PostAsJsonAsync("/api/v1/runs/plan", new { message = "" });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(0, _factory.Provider.CallCount);

@@ -29,38 +29,6 @@ public sealed class RunRepository : IRunRepository
         _logger = logger;
     }
 
-    public async Task StartAsync(
-        Guid runId,
-        string userInput,
-        Guid? conversationId,
-        Guid? userId,
-        CancellationToken cancellationToken)
-    {
-        // A caller may supply a run id that already exists; re-running it would violate
-        // the primary key, so treat an existing row as already started.
-        var exists = await _context.AgentRuns
-            .AnyAsync(r => r.Id == runId, cancellationToken);
-
-        if (exists)
-        {
-            _logger.LogWarning("Run {RunId} already exists; not creating it again.", runId);
-            return;
-        }
-
-        _context.AgentRuns.Add(new AgentRun
-        {
-            Id = runId,
-            OrganizationId = _tenant.OrganizationId,
-            ConversationId = conversationId,
-            UserId = userId,
-            UserInput = userInput,
-            Status = RunStatus.Running,
-            CreatedAt = DateTimeOffset.UtcNow,
-        });
-
-        await _context.SaveChangesAsync(cancellationToken);
-    }
-
     public async Task CompleteAsync(
         RunResult result,
         decimal? estimatedCostUsd,
@@ -74,7 +42,7 @@ public sealed class RunRepository : IRunRepository
 
         if (run is null)
         {
-            // StartAsync should have created it. Recover rather than lose the record of
+            // Enqueueing should have created it. Recover rather than lose the record of
             // a run that actually happened.
             _logger.LogWarning(
                 "Run {RunId} was not started before completing; inserting it now.", result.RunId);

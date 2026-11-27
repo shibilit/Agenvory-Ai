@@ -4,6 +4,7 @@ using Agenvory.Infrastructure.AI;
 using Agenvory.Infrastructure.AI.Claude;
 using Agenvory.Infrastructure.Mcp;
 using Agenvory.Infrastructure.Persistence;
+using Agenvory.Infrastructure.Queue;
 using Agenvory.Infrastructure.Repositories;
 using Agenvory.Infrastructure.Tools;
 using Anthropic;
@@ -11,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Npgsql;
 
 namespace Agenvory.Infrastructure;
 
@@ -95,6 +97,38 @@ public static class DependencyInjection
         services.AddScoped<IRunRepository, RunRepository>();
         services.AddScoped<IUsageRepository, UsageRepository>();
         services.AddScoped<IUsageTracker, DatabaseUsageTracker>();
+        services.AddScoped<IRunQueue, PostgresRunQueue>();
+
+        services.AddAgenvoryRunDispatcher(configuration);
+
+        return services;
+    }
+
+    /// <summary>
+    /// The cross-tenant half of the queue: claiming work and recovering it.
+    /// </summary>
+    /// <remarks>
+    /// Given its own connection source rather than <c>AppDbContext</c>, because these
+    /// statements must see every organization's runs and the context exists to stop
+    /// exactly that.
+    /// </remarks>
+    private static IServiceCollection AddAgenvoryRunDispatcher(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.AddOptions<WorkerOptions>()
+            .Bind(configuration.GetSection(WorkerOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        services.AddSingleton(_ =>
+            NpgsqlDataSource.Create(
+                configuration.GetConnectionString(ConnectionStringName)
+                ?? throw new InvalidOperationException(
+                    $"No '{ConnectionStringName}' connection string is configured.")));
+
+        services.AddSingleton<IRunDispatcher, PostgresRunDispatcher>();
+        services.AddSingleton<RunProcessor>();
 
         return services;
     }

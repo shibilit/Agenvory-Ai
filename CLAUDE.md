@@ -40,7 +40,7 @@ Rules:
 
 ## Current state
 
-Milestones 1-7 are complete. M1: solution, seven projects, references, EF Core
+Milestones 1-8 are complete. M1: solution, seven projects, references, EF Core
 packages, `AppDbContext`, core entities, `/health` and `/api/v1/ping`. M2: the
 `ClaudeProvider` on the official Anthropic .NET SDK, validated options, DI wiring,
 usage tracking with cost estimation, `POST /api/v1/ai/complete`, and a fake provider
@@ -53,7 +53,9 @@ and usage persistence, and the history and usage endpoints. M6: tool calling —
 Claude tool-use loop, the permission and schema gate, sandboxed file tools, and the
 tool-execution audit trail. M7: MCP integrations — remote tool servers presented as
 ordinary tools through the same gate, namespaced names, per-server exposure and
-per-agent grants.
+per-agent grants. M8: background execution — a durable PostgreSQL queue, a Worker that
+claims and executes runs, lease-based recovery, idempotent accept and cooperative
+cancellation.
 
 | # | Milestone | Status |
 | - | --------- | ------ |
@@ -64,8 +66,8 @@ per-agent grants.
 | M5 | PostgreSQL — persistent data, migrations | Done |
 | M6 | Tool calling | Done |
 | M7 | MCP integrations | Done |
-| M8 | Background workers | Next |
-| M9 | Memory | Pending |
+| M8 | Background workers | Done |
+| M9 | Memory | Next |
 | M10 | Next.js frontend | Pending |
 | M11 | Authentication | Pending |
 | M12 | Deployment | Pending |
@@ -161,9 +163,75 @@ returned with `ReviewApproved: false` — not silently presented as approved.
 `Record` overwrites a task's earlier execution, so a result has one row per task showing
 where it ended up, not one row per attempt. `Attempts` carries the retry count.
 
-The run endpoints are synchronous today. M8 moves execution to the Worker behind a
-durable queue; the response already carries `runId` so that change does not break
-callers.
+Execution runs in the Worker, off a durable queue — see Background execution below.
+The orchestrator itself is unchanged by that: it still takes a request and a run id and
+returns a `RunResult`, and knows nothing about queues.
+
+## Background execution
+
+`POST /api/v1/runs` accepts a run and returns **202** with its id. The Worker executes
+it. Only planning (`POST /api/v1/runs/plan`) is still synchronous — it is one model
+call and returns a plan rather than a run.
+
+**The queue is the `agent_runs` table.** No Redis, no broker. The run row *is* the job,
+so claiming work and recording its result happen against one row in one transaction; a
+separate queue could acknowledge a job whose result never landed, or lose a job whose
+result did. An in-memory queue was never an option — a restart would drop accepted work.
+
+`Infrastructure/Queue/` holds it:
+
+- `PostgresRunQueue` (`IRunQueue`) — the tenant-scoped half: accept, cancel, settle.
+- `PostgresRunDispatcher` (`IRunDispatcher`) — the cross-tenant half: claim and recover.
+- `RunProcessor` — claims one run and executes it. All the decisions live here; the
+  hosted service only decides when to call it, which is why a test can drive a run
+  without hosting anything or waiting on a poll interval.
+
+### Two halves, on purpose
+
+Claiming is **deliberately cross-tenant**: one worker serves every organization. So
+`PostgresRunDispatcher` works against an `NpgsqlDataSource` directly and never holds an
+`AppDbContext`. That is not a shortcut around the tenant filter — it means a LINQ query
+added there later cannot silently return nothing because the filter did not match.
+Everything on `IRunQueue` is tenant-scoped and uses the filtered context as normal.
+
+`ClaimedRun` carries the organization id, and `RunProcessor` binds it to a
+`WorkerTenantContext` **before resolving anything else in that scope** —
+`AppDbContext` captures the organization id in its constructor, so the order is
+load-bearing. That context throws when read unset (rather than returning `Guid.Empty`,
+which would look like an empty database) and throws on a second `SetOrganization`
+(which is the one way a run could write into the wrong tenant).
+
+### Claiming and recovery
+
+The claim is a single `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)`.
+`SKIP LOCKED` is what makes concurrent workers safe: each skips rows another has locked
+instead of blocking or racing. A test runs four claims in parallel and asserts four
+distinct runs.
+
+A claim is a **timestamp, not a lock**, so a worker that is killed leaves a row marked
+`Running` that nothing will finish. `AbandonedRunReaper` sweeps for claims older than
+`LeaseSeconds` and returns them to the queue — or fails them once `AttemptCount` reaches
+`MaxAttempts`, because a run that kills its worker every time must not be retried
+forever. `LeaseSeconds` must comfortably exceed the orchestrator's `RunTimeoutSeconds`;
+set it shorter and a healthy run gets reclaimed while still working, executing the same
+request twice.
+
+Enqueue is **idempotent on the run id** — a client retrying a timed-out POST gets the
+existing run back, not a second one. The unique-violation path is handled too, for two
+requests racing on the same id.
+
+### Cancellation is cooperative
+
+`POST /api/v1/runs/{id}/cancel` cancels a queued run outright. A *running* one can only
+be flagged: nothing in the API can reach into another process and halt it. The processor
+polls `CancelRequested` every `CancellationPollSeconds` and trips the orchestrator's
+token. The claim also skips rows already flagged.
+
+A worker shutting down returns its run to the queue rather than failing it — nothing is
+wrong with the work, and the lease would return it anyway.
+
+`AwaitingApproval` exists in `RunStatus` but nothing sets it yet; the approval workflow
+is still unbuilt.
 
 ## Persistence
 

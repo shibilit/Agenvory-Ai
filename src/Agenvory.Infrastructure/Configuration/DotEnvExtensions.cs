@@ -1,8 +1,12 @@
-namespace Agenvory.API.Extensions;
+using Microsoft.Extensions.Configuration;
+
+namespace Agenvory.Infrastructure.Configuration;
 
 /// <summary>
 /// Loads the repository's git-ignored <c>.env</c> into configuration for local
 /// development, so <c>dotnet run</c> sees the same variables Docker Compose injects.
+/// Lives here rather than in either host, because the API and the Worker both need it
+/// and must read the same file.
 /// </summary>
 /// <remarks>
 /// Real environment variables always win — a value already present in configuration is

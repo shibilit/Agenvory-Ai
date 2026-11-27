@@ -19,12 +19,10 @@ public sealed class RecordingRunRepository : IRunRepository
 
     public List<decimal?> CompletedCosts { get; } = [];
 
-    public Task StartAsync(
-        Guid runId,
-        string userInput,
-        Guid? conversationId,
-        Guid? userId,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Pretends a run was accepted, which the queue does in production.
+    /// </summary>
+    public void Seed(Guid runId, string userInput, Guid? conversationId = null)
     {
         Started.Add(runId);
 
@@ -33,11 +31,8 @@ public sealed class RecordingRunRepository : IRunRepository
             Id = runId,
             UserInput = userInput,
             ConversationId = conversationId,
-            UserId = userId,
-            Status = Domain.Enums.RunStatus.Running,
+            Status = Domain.Enums.RunStatus.Queued,
         };
-
-        return Task.CompletedTask;
     }
 
     public Task CompleteAsync(

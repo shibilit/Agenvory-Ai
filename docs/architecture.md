@@ -10,9 +10,11 @@ Next.js frontend  ->  ASP.NET Core API  ->  Application layer  ->  Domain layer
                           Background Worker (durable execution)
 ```
 
-The API accepts a request, persists a run and returns a run id. It never blocks on a
-long-running agent workflow. The Worker picks up pending runs and executes them;
-progress reaches the browser over SignalR.
+The API accepts a request, writes the run as `Queued` and returns its id. It never
+blocks on a long-running agent workflow. The Worker claims queued runs and executes
+them. The queue is the `agent_runs` table itself — the run row is the job, so claiming
+work and recording its result happen in one transaction against one row. Progress
+reaches the browser over SignalR (Milestone 10); until then, poll the run.
 
 ## Projects
 
@@ -59,6 +61,11 @@ not appear in a signature above the Infrastructure layer.
    verdict, persisted to `agent_runs`, `agent_executions`, `tool_executions` and
    `usage_records`.
 
+Steps 2 to 8 happen in the Worker, not in the request that accepted the run. A claim is
+a timestamp rather than a lock, so a worker that dies leaves a run that the reaper
+returns to the queue once the lease expires — bounded by `MaxAttempts`, because a run
+that kills its worker every time must not be retried forever.
+
 ## Limits
 
 Every loop in this system is bounded, and the bound is configuration rather than a
@@ -73,6 +80,8 @@ constant in code:
 | `TotalTokenBudget` | Runaway spend. Checked before each task starts. |
 | `RunTimeoutSeconds` | A run that never finishes. |
 | Per-agent `TimeoutSeconds` | One agent turn hanging the run. |
+| `Worker:LeaseSeconds` | A run stuck Running forever because its worker died. |
+| `Worker:MaxAttempts` | A run that crashes its worker being retried without end. |
 | `MaxToolCallsPerTurn` | A model that keeps asking for one more tool call. |
 | `ToolTimeoutSeconds` | A tool that never returns, cooperative or not. |
 | `MaxOutputCharacters` | A tool result eating the context window and the budget. |

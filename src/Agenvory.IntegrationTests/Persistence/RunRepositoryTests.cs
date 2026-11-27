@@ -2,6 +2,7 @@ using Agenvory.Application.Orchestration;
 using Agenvory.Domain.Entities;
 using Agenvory.Domain.Enums;
 using Agenvory.Infrastructure.Persistence;
+using Agenvory.Infrastructure.Queue;
 using Agenvory.Infrastructure.Repositories;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -34,6 +35,15 @@ public class RunRepositoryTests : IAsyncLifetime
     private RunRepository CreateRepository(AppDbContext context, Guid organizationId) =>
         new(context, new TestTenant(organizationId), NullLogger<RunRepository>.Instance);
 
+    private static PostgresRunQueue CreateQueue(AppDbContext context, Guid organizationId) =>
+        new(context, new TestTenant(organizationId), NullLogger<PostgresRunQueue>.Instance);
+
+    /// <summary>Accepts a run the way the API does, so the row exists to be completed.</summary>
+    private static Task EnqueueAsync(
+        AppDbContext context, Guid organizationId, Guid runId, string userInput) =>
+        CreateQueue(context, organizationId)
+            .EnqueueAsync(runId, userInput, null, null, default);
+
     private static RunResult CompletedRun(Guid runId, params TaskExecution[] executions) =>
         new(
             RunId: runId,
@@ -64,38 +74,40 @@ public class RunRepositoryTests : IAsyncLifetime
             DurationMs: 1200, Attempts: attempts);
 
     [SkippableFact]
-    public async Task StartAsync_CreatesTheRunAsRunning_BeforeAnyAgentExecutes()
+    public async Task AnAcceptedRun_IsVisibleAsQueuedBeforeAnythingExecutes()
     {
         Skip.IfNot(_postgres.Available, _postgres.SkipReason);
 
         var runId = Guid.NewGuid();
 
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
-        var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "Compare gym software", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Compare gym software");
 
         await using var reader = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var run = await reader.AgentRuns.AsNoTracking().SingleAsync(r => r.Id == runId);
 
-        // Visible while the run is still going, which is what makes polling possible.
-        Assert.Equal(RunStatus.Running, run.Status);
+        // Queued, not Running: the API accepts the work and a worker picks it up later.
+        // Visible immediately either way, which is what makes polling possible.
+        Assert.Equal(RunStatus.Queued, run.Status);
         Assert.Equal("Compare gym software", run.UserInput);
+        Assert.Null(run.ClaimedAt);
+        Assert.Null(run.StartedAt);
         Assert.Null(run.CompletedAt);
+        Assert.Equal(0, run.AttemptCount);
     }
 
     [SkippableFact]
-    public async Task StartAsync_IsIdempotentForTheSameRunId()
+    public async Task AcceptingTheSameRunIdTwice_DoesNotCreateASecondRun()
     {
         Skip.IfNot(_postgres.Available, _postgres.SkipReason);
 
         var runId = Guid.NewGuid();
 
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
-        var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "First", null, null, default);
-        await repository.StartAsync(runId, "Second", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "First");
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Second");
 
         await using var reader = _postgres.CreateContext(Organization.DefaultOrganizationId);
 
@@ -114,7 +126,7 @@ public class RunRepositoryTests : IAsyncLifetime
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "Compare gym software", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Compare gym software");
         await repository.CompleteAsync(
             CompletedRun(runId,
                 Execution("plan", "planner", order: 1),
@@ -157,7 +169,7 @@ public class RunRepositoryTests : IAsyncLifetime
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "Compare gym software", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Compare gym software");
 
         await repository.CompleteAsync(
             CompletedRun(runId, Execution("t1", "writer", output: "# Draft one")),
@@ -190,7 +202,7 @@ public class RunRepositoryTests : IAsyncLifetime
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "Compare gym software", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Compare gym software");
 
         var failed = CompletedRun(runId, Execution("t1", "researcher", ExecutionStatus.Failed))
             with { Status = RunStatus.Failed, FailureReason = "Task 't1' (researcher) failed." };
@@ -235,7 +247,7 @@ public class RunRepositoryTests : IAsyncLifetime
         await using var context = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var repository = CreateRepository(context, Organization.DefaultOrganizationId);
 
-        await repository.StartAsync(runId, "Compare gym software", null, null, default);
+        await EnqueueAsync(context, Organization.DefaultOrganizationId, runId, "Compare gym software");
         await repository.CompleteAsync(
             CompletedRun(runId,
                 Execution("t2", "writer", order: 3),
@@ -263,7 +275,7 @@ public class RunRepositoryTests : IAsyncLifetime
 
         for (var i = 0; i < 3; i++)
         {
-            await repository.StartAsync(Guid.NewGuid(), $"Request {i}", null, null, default);
+            await EnqueueAsync(context, Organization.DefaultOrganizationId, Guid.NewGuid(), $"Request {i}");
             await Task.Delay(10);
         }
 
@@ -287,8 +299,7 @@ public class RunRepositoryTests : IAsyncLifetime
         var runId = Guid.NewGuid();
 
         await using var writer = _postgres.CreateContext(Organization.DefaultOrganizationId);
-        await CreateRepository(writer, Organization.DefaultOrganizationId)
-            .StartAsync(runId, "Confidential request", null, null, default);
+        await EnqueueAsync(writer, Organization.DefaultOrganizationId, runId, "Confidential request");
 
         await using var intruder = _postgres.CreateContext(OtherOrganizationId);
         var repository = CreateRepository(intruder, OtherOrganizationId);
@@ -311,7 +322,7 @@ public class RunRepositoryTests : IAsyncLifetime
 
         await using var writer = _postgres.CreateContext(Organization.DefaultOrganizationId);
         var repository = CreateRepository(writer, Organization.DefaultOrganizationId);
-        await repository.StartAsync(runId, "Confidential request", null, null, default);
+        await EnqueueAsync(writer, Organization.DefaultOrganizationId, runId, "Confidential request");
         await repository.CompleteAsync(
             CompletedRun(runId, Execution("t1", "writer", output: "Confidential output")),
             0.001m, default);

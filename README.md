@@ -98,24 +98,42 @@ curl -X POST http://localhost:5080/api/v1/agents/researcher/run -H "Content-Type
 
 ## Running the whole team
 
-One request, planned and executed across agents:
+Runs execute in the background, so you need both processes:
+
+```powershell
+dotnet run --project src/Agenvory.API
+```
+
+```powershell
+dotnet run --project src/Agenvory.Worker
+```
+
+Accept a run — this returns straight away with its id:
 
 ```powershell
 curl -X POST http://localhost:5080/api/v1/runs -H "Content-Type: application/json" -d '{\"message\":\"Compare five gym management platforms and write a strategy report.\"}'
 ```
 
+Then follow it:
+
+```powershell
+curl http://localhost:5080/api/v1/runs/<runId>
+```
+
 The Planner breaks the request into tasks, the orchestrator validates the plan and runs
 it in dependency order (independent tasks in parallel), and the Reviewer checks the
-result. The response carries the deliverable, every agent execution, token counts and an
+result. The run is visible as `Queued` immediately, `Running` once a worker claims it,
+and finally carries the deliverable, every agent execution, token counts and an
 estimated cost.
+
+Supply your own `runId` to make the call idempotent — retrying will not start a second
+run. Change your mind with `POST /api/v1/runs/{id}/cancel`.
 
 To see the plan without paying for the run:
 
 ```powershell
 curl -X POST http://localhost:5080/api/v1/runs/plan -H "Content-Type: application/json" -d '{\"message\":\"Compare five gym management platforms.\"}'
 ```
-
-Runs are synchronous for now; Milestone 8 moves them to the background Worker.
 
 ## Database
 
@@ -187,13 +205,13 @@ application still starts, and the other servers still work.
 
 ## Status
 
-Milestones 1-7 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+Milestones 1-8 of 12 complete: the Clean Architecture skeleton, a Claude provider with
 validated configuration and cost tracking, seven agents runnable individually, an
 orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
 loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
 data layer, and the Claude tool-use loop with per-agent permissions, schema validation
-an audit trail, and MCP integrations that bring external tool servers through that same
-gate. Milestone 8 is background workers — moving runs onto a durable queue so the API
-accepts a request and returns a run id immediately.
+an audit trail, MCP integrations that bring external tool servers through that same
+gate, and background execution on a durable PostgreSQL queue with lease-based recovery.
+Milestone 9 is memory — letting agents recall context across runs.
 
 Secrets live in `.env` and environment variables only. Never commit an API key.

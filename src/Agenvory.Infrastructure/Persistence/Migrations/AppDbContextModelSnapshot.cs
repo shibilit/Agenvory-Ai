@@ -198,6 +198,23 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempt_count");
+
+                    b.Property<bool>("CancelRequested")
+                        .HasColumnType("boolean")
+                        .HasColumnName("cancel_requested");
+
+                    b.Property<DateTimeOffset?>("ClaimedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("claimed_at");
+
+                    b.Property<string>("ClaimedBy")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("claimed_by");
+
                     b.Property<DateTimeOffset?>("CompletedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("completed_at");
@@ -255,6 +272,10 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("review_iterations");
 
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(50)
@@ -281,6 +302,12 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("OrganizationId", "Status")
                         .HasDatabaseName("ix_agent_runs_organization_id_status");
+
+                    b.HasIndex("Status", "ClaimedAt")
+                        .HasDatabaseName("ix_agent_runs_lease");
+
+                    b.HasIndex("Status", "CreatedAt")
+                        .HasDatabaseName("ix_agent_runs_queue");
 
                     b.ToTable("agent_runs", (string)null);
                 });

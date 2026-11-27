@@ -7,23 +7,12 @@ namespace Agenvory.Application.Interfaces;
 /// Persists runs and reads them back.
 /// </summary>
 /// <remarks>
-/// A run is written in two steps. The row is created before any agent executes, so
-/// usage records produced during the run have a run to point at and the run is visible
-/// while it is still going; it is updated once when the run ends. Milestone 8 moves
-/// both calls into the Worker and updates the row as each task finishes.
+/// The row itself is created by <see cref="IRunQueue.EnqueueAsync"/> when the run is
+/// accepted, which is also what puts it in the queue. This type updates that row once
+/// the Worker has executed it, and reads runs back.
 /// </remarks>
 public interface IRunRepository
 {
-    /// <summary>
-    /// Creates the run row with <see cref="Domain.Enums.RunStatus.Running"/>.
-    /// </summary>
-    Task StartAsync(
-        Guid runId,
-        string userInput,
-        Guid? conversationId,
-        Guid? userId,
-        CancellationToken cancellationToken);
-
     /// <summary>
     /// Writes the finished run: its status, deliverable, plan, cost and one row per
     /// task execution.

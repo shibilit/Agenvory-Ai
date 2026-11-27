@@ -27,8 +27,7 @@ public static class RunEndpoints
 
         group.MapPost("/", async (
             StartRunRequest request,
-            IAgentOrchestrator orchestrator,
-            IRunRepository runs,
+            IRunQueue queue,
             CancellationToken cancellationToken) =>
         {
             if (Validate(request) is { } validationProblem)
@@ -38,21 +37,64 @@ public static class RunEndpoints
 
             var runId = request.RunId ?? Guid.NewGuid();
 
-            // Created before any agent runs, so the run is visible while it is still
-            // going and the usage ledger has a run id to correlate against.
-            await runs.StartAsync(
+            var accepted = await queue.EnqueueAsync(
                 runId, request.Message, request.ConversationId, request.UserId,
                 cancellationToken);
 
-            var result = await orchestrator.RunAsync(request.Message, runId, cancellationToken);
-            var cost = EstimateRunCost(result);
+            var response = new RunAcceptedResponse(
+                RunId: accepted.RunId,
+                Status: accepted.Status.ToString(),
+                AlreadyQueued: accepted.AlreadyQueued,
+                Message: accepted.AlreadyQueued
+                    ? "This run was already accepted; nothing new was queued."
+                    : "Run accepted. Poll the run to follow its progress.");
 
-            await runs.CompleteAsync(result, cost, cancellationToken);
-
-            return Results.Ok(ToResponse(result));
+            // 202, not 200: the work has been accepted, not done. The Location header
+            // points at where the result will appear.
+            return Results.Accepted($"/api/v1/runs/{accepted.RunId}", response);
         })
         .WithName("StartRun")
-        .WithSummary("Plans and executes a multi-agent run, then returns the result.");
+        .WithSummary("Accepts a multi-agent run for background execution and returns its id.");
+
+        group.MapPost("/{id:guid}/cancel", async (
+            Guid id,
+            IRunQueue queue,
+            CancellationToken cancellationToken) =>
+        {
+            var outcome = await queue.RequestCancellationAsync(id, cancellationToken);
+
+            if (outcome == CancelOutcome.NotFound)
+            {
+                return Results.Problem(
+                    title: "No such run.",
+                    detail: $"This organization has no run with id {id}.",
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+
+            var response = new CancelRunResponse(
+                RunId: id,
+                Outcome: outcome.ToString(),
+                Message: outcome switch
+                {
+                    CancelOutcome.CancelledImmediately =>
+                        "The run had not started and is now cancelled.",
+
+                    // Cooperative: nothing here can reach into the worker and halt it.
+                    CancelOutcome.CancellationRequested =>
+                        "The run is executing. The worker has been asked to stop and " +
+                        "will settle the run shortly.",
+
+                    _ => "The run had already finished, so there was nothing to cancel.",
+                });
+
+            // 409 for a finished run: the request was understood but conflicts with the
+            // run's state, and a 200 would imply something was cancelled.
+            return outcome == CancelOutcome.AlreadyFinished
+                ? Results.Json(response, statusCode: StatusCodes.Status409Conflict)
+                : Results.Accepted($"/api/v1/runs/{id}", response);
+        })
+        .WithName("CancelRun")
+        .WithSummary("Asks for a run to stop, cancelling it outright if it has not started.");
 
         group.MapGet("/", async (
             IRunRepository runs,
@@ -166,34 +208,6 @@ public static class RunEndpoints
                 g => g.Select(r => r.ErrorMessage ?? "Invalid value.").ToArray()));
     }
 
-    private static RunResponse ToResponse(RunResult result) => new(
-        RunId: result.RunId,
-        Status: result.Status.ToString(),
-        Goal: result.Goal,
-        FinalOutput: result.FinalOutput,
-        ReviewApproved: result.ReviewApproved,
-        ReviewIterations: result.ReviewIterations,
-        FailureReason: result.FailureReason,
-        InputTokens: result.InputTokens,
-        OutputTokens: result.OutputTokens,
-        EstimatedCostUsd: EstimateRunCost(result),
-        DurationMs: result.DurationMs,
-        Executions: result.Executions
-            .Select(e => new ExecutionResponse(
-                Order: e.Order,
-                TaskId: e.TaskId,
-                Agent: e.Agent,
-                Description: e.Description,
-                Status: e.Status.ToString(),
-                Output: e.Output,
-                FailureReason: e.FailureReason,
-                InputTokens: e.InputTokens,
-                OutputTokens: e.OutputTokens,
-                Model: e.Model,
-                DurationMs: e.DurationMs,
-                Attempts: e.Attempts))
-            .ToList());
-
     private static RunSummaryResponse ToSummary(AgentRun run) => new(
         RunId: run.Id,
         Status: run.Status.ToString(),
@@ -238,38 +252,4 @@ public static class RunEndpoints
         DurationMs: execution.DurationMs,
         Attempts: execution.Attempts);
 
-    /// <summary>
-    /// Sums per-execution cost. A run can span models, so it is priced execution by
-    /// execution; the total is null if any priced-model lookup fails, because a partial
-    /// sum presented as the run's cost would understate the bill.
-    /// </summary>
-    private static decimal? EstimateRunCost(RunResult result)
-    {
-        var total = 0m;
-
-        foreach (var execution in result.Executions)
-        {
-            if (execution.InputTokens == 0 && execution.OutputTokens == 0)
-            {
-                continue;
-            }
-
-            if (execution.Model is null)
-            {
-                return null;
-            }
-
-            var cost = ModelPricing.EstimateCostUsd(
-                execution.Model, execution.InputTokens, execution.OutputTokens);
-
-            if (cost is null)
-            {
-                return null;
-            }
-
-            total += cost.Value;
-        }
-
-        return total;
-    }
 }

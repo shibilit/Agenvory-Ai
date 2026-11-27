@@ -28,11 +28,23 @@ public sealed class AgentRunConfiguration : IEntityTypeConfiguration<AgentRun>
 
         builder.Property(r => r.EstimatedCostUsd).HasPrecision(18, 8);
         builder.Property(r => r.CreatedAt).IsRequired();
+        builder.Property(r => r.ClaimedBy).HasMaxLength(200);
 
         // The dashboard's main query: this organization's runs, newest first.
         builder.HasIndex(r => new { r.OrganizationId, r.CreatedAt });
         builder.HasIndex(r => new { r.OrganizationId, r.Status });
         builder.HasIndex(r => r.ConversationId);
+
+        // The worker's claim query, which runs on every poll across every tenant.
+        // Deliberately NOT prefixed by organization_id: a worker serves all of them,
+        // so leading with the tenant would make the index useless for this scan.
+        builder.HasIndex(r => new { r.Status, r.CreatedAt })
+            .HasDatabaseName("ix_agent_runs_queue");
+
+        // Finding abandoned claims: the reaper looks for Running rows whose lease has
+        // expired.
+        builder.HasIndex(r => new { r.Status, r.ClaimedAt })
+            .HasDatabaseName("ix_agent_runs_lease");
     }
 }
 

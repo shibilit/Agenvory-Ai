@@ -19,6 +19,8 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
 
     public RecordingRunRepository Runs { get; } = new();
 
+    public RecordingRunQueue Queue { get; } = new();
+
     public RecordingUsageTracker Usage { get; } = new();
 
     public StubUsageRepository UsageReports { get; } = new();
@@ -38,6 +40,9 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
             services.RemoveAll<IRunRepository>();
             services.AddSingleton<IRunRepository>(Runs);
 
+            services.RemoveAll<IRunQueue>();
+            services.AddSingleton<IRunQueue>(Queue);
+
             services.RemoveAll<IUsageTracker>();
             services.AddSingleton<IUsageTracker>(Usage);
 
@@ -50,6 +55,7 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
     {
         Provider.Reset();
         Runs.Reset();
+        Queue.Reset();
         Usage.Reset();
         UsageReports.Reset();
     }

@@ -46,6 +46,31 @@ public sealed record RunResponse(
     IReadOnlyList<ExecutionResponse> Executions
 );
 
+/// <summary>
+/// The acknowledgement for an accepted run.
+/// </summary>
+/// <remarks>
+/// A run is accepted, not performed: the Worker executes it. Poll
+/// <c>GET /api/v1/runs/{id}</c> for progress and the result.
+/// </remarks>
+/// <param name="AlreadyQueued">
+/// True when this run id was already known, so nothing new was accepted. Lets a client
+/// retry a timed-out request without starting a second run.
+/// </param>
+public sealed record RunAcceptedResponse(
+    Guid RunId,
+    string Status,
+    bool AlreadyQueued,
+    string Message
+);
+
+/// <summary>The outcome of asking for a run to stop.</summary>
+public sealed record CancelRunResponse(
+    Guid RunId,
+    string Outcome,
+    string Message
+);
+
 /// <summary>A run in the history list, without its executions or output.</summary>
 public sealed record RunSummaryResponse(
     Guid RunId,

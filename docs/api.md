@@ -3,7 +3,7 @@
 Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
 validation on input, a consistent error shape and correct HTTP status codes.
 
-## Live today (Milestones 1-7)
+## Live today (Milestones 1-8)
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
@@ -13,8 +13,9 @@ validation on input, a consistent error shape and correct HTTP status codes.
 | GET | `/api/v1/agents` | List the built-in agents |
 | GET | `/api/v1/agents/{name}` | Describe one agent |
 | POST | `/api/v1/agents/{name}/run` | Run one agent (Agent Playground) |
-| POST | `/api/v1/runs` | Plan and execute a multi-agent run |
+| POST | `/api/v1/runs` | Accept a multi-agent run for background execution |
 | POST | `/api/v1/runs/plan` | Produce and validate a plan without executing it |
+| POST | `/api/v1/runs/{id}/cancel` | Ask for a run to stop |
 | GET | `/api/v1/runs` | This organization's recent runs |
 | GET | `/api/v1/runs/{id}` | A persisted run with its executions |
 | GET | `/api/v1/runs/{id}/executions` | What each agent did, in order |
@@ -30,56 +31,49 @@ not exist — which is the point.
 
 ### POST /api/v1/runs
 
-Plans and executes a multi-agent run.
-
-**This endpoint is synchronous today.** The request waits for the whole run — fine for
-a handful of tasks, not for production. Milestone 8 puts runs on a durable queue so
-this returns a run id immediately and the Worker executes it. The response already
-carries `runId`, so a caller reading that field keeps working after the change.
+Accepts a run and returns immediately. The Worker executes it.
 
 ```json
 { "message": "Compare five gym management platforms and write a strategy report." }
 ```
 
+Returns **202 Accepted**, with a `Location` header pointing at where the result will
+appear:
+
 ```json
 {
-  "runId": "3ca5b9d5-484a-483a-a2ea-2f9dfe03f17b",
-  "status": "Completed",
-  "goal": "Compare gym management software",
-  "finalOutput": "# Gym software comparison\n\n...",
-  "reviewApproved": true,
-  "reviewIterations": 1,
-  "failureReason": null,
-  "inputTokens": 200,
-  "outputTokens": 400,
-  "estimatedCostUsd": 0.0088,
-  "durationMs": 41200,
-  "executions": [
-    {
-      "order": 1, "taskId": "plan", "agent": "planner",
-      "description": "Produce the task plan.", "status": "Completed",
-      "output": "", "failureReason": null,
-      "inputTokens": 50, "outputTokens": 100,
-      "model": "claude-opus-5-5", "durationMs": 8100, "attempts": 1
-    }
-  ]
+  "runId": "a1c19595-740c-42b5-a6e5-d56714c95d78",
+  "status": "Queued",
+  "alreadyQueued": false,
+  "message": "Run accepted. Poll the run to follow its progress."
 }
 ```
 
-`status` is `Completed` or `Failed`. A run is `Failed` when any task failed or when it
-hit its token budget — a run cut short did not finish its plan, so reporting
-`Completed` would present a partial deliverable as whole.
+202, not 200: the work has been accepted, not done. Poll `GET /api/v1/runs/{id}` for
+progress — the run is visible as `Queued` straight away, becomes `Running` when a
+worker claims it, and ends `Completed`, `Failed` or `Cancelled`.
 
-`reviewApproved` is `null` when the plan had no reviewer step, and `false` when the
-Reviewer still wanted changes after the last allowed revision round. The deliverable
-exists in that case but did not pass, and the caller is told rather than left to assume.
+Supply your own `runId` to make the call idempotent. Retrying with the same id returns
+`alreadyQueued: true` and starts nothing new, so a client that retries a timed-out POST
+does not run the same request twice.
 
-Per-execution `status` is `Completed`, `Failed` or `Skipped`. A task is `Skipped` when
-a dependency did not complete, or when the run reached its token budget before the task
-started. `attempts` above 1 means a retryable failure was retried.
+A run needs the Worker to be running:
 
-The whole run returning `200` even when `status` is `Failed` is deliberate: the
-orchestrator ran and is reporting what happened. Only a malformed request is a 4xx.
+```powershell
+dotnet run --project src/Agenvory.Worker
+```
+
+### POST /api/v1/runs/{id}/cancel
+
+Asks for a run to stop. Returns **202** with the outcome:
+
+- `CancelledImmediately` — it had not started, so it is now `Cancelled`.
+- `CancellationRequested` — it is executing. Cancellation is cooperative: the API
+  cannot halt another process, so the worker holding the run notices and settles it
+  within a few seconds.
+
+Returns **409** when the run has already finished — a 200 would imply something was
+cancelled — and **404** when this organization has no such run.
 
 ### POST /api/v1/runs/plan
 

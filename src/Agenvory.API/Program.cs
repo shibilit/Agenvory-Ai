@@ -1,7 +1,9 @@
 using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
+using System.Text.Json.Serialization;
 using Agenvory.API.Contracts;
 using Agenvory.API.Extensions;
+using Agenvory.API.Realtime;
 using Agenvory.Application;
 using Agenvory.Application.Exceptions;
 using Agenvory.Application.Interfaces;
@@ -25,6 +27,38 @@ builder.Services.AddProblemDetails();
 builder.Services.AddAgenvoryApplication(builder.Configuration);
 builder.Services.AddAgenvoryInfrastructure(builder.Configuration);
 
+// Milestone 10: the dashboard is a separate origin, so it needs CORS, and live run
+// progress needs a hub plus the service that feeds it.
+builder.Services.AddOptions<DashboardOptions>()
+    .Bind(builder.Configuration.GetSection(DashboardOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+var dashboardOrigins = builder.Configuration
+    .GetSection(DashboardOptions.SectionName)
+    .Get<DashboardOptions>()?.AllowedOrigins ?? new DashboardOptions().AllowedOrigins;
+
+builder.Services.AddCors(options => options.AddPolicy(
+    DashboardOptions.CorsPolicyName,
+    policy => policy
+        .WithOrigins(dashboardOrigins)
+        .AllowAnyHeader()
+        .AllowAnyMethod()
+        // Needed by the SignalR WebSocket handshake, and by whatever Milestone 11
+        // chooses for auth. Possible only because the origins above are a real list.
+        .AllowCredentials()));
+
+// Enum names, not numbers. The PostgreSQL payload already travels as names, and
+// leaving the hub on the default options silently sent the browser `4` where the
+// dashboard's contract says "TaskFinished" -- a Live feed of bare digits. Keeping one
+// representation across both hops also means reordering RunStage cannot quietly
+// reinterpret an event in transit.
+builder.Services
+    .AddSignalR()
+    .AddJsonProtocol(options =>
+        options.PayloadSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+builder.Services.AddHostedService<RunProgressBroadcaster>();
+
 var app = builder.Build();
 
 // Create the file tools' sandbox up front, so the directory the agents are confined to
@@ -40,6 +74,9 @@ if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
+
+// Before any endpoint, so a preflight is answered rather than routed.
+app.UseCors(DashboardOptions.CorsPolicyName);
 
 // Liveness probe. Dependency checks (PostgreSQL, Claude API) are added with the
 // milestones that introduce those dependencies.
@@ -71,6 +108,10 @@ app.MapMcpEndpoints();
 
 // Milestone 9: what agents will be told in future runs.
 app.MapMemoryEndpoints();
+
+// Milestone 10: live run progress for the dashboard. The Worker publishes over
+// PostgreSQL NOTIFY; RunProgressBroadcaster forwards it here.
+app.MapHub<RunHub>(RunHub.Route);
 
 // Milestone 2: proves the Claude provider end to end. Agent and run endpoints, which
 // are asynchronous and return a run id, arrive with the orchestrator.

@@ -9,6 +9,7 @@ workflows.
 ## Requirements
 
 - .NET 10 SDK
+- Node.js 20 or newer (for the dashboard)
 - Docker Desktop (for local PostgreSQL)
 - An Anthropic API key (from Milestone 2 on)
 
@@ -49,7 +50,7 @@ src/Agenvory.API               REST API, SignalR
 src/Agenvory.Worker            background execution
 src/Agenvory.UnitTests         domain and application tests
 src/Agenvory.IntegrationTests  API and database tests
-frontend/                      Next.js dashboard (Milestone 10)
+frontend/agenvory-dashboard    Next.js operator console
 docs/                          architecture, database, API
 ```
 
@@ -238,15 +239,54 @@ every future run, so curating memory through the API keeps a person in that path
 Every query is scoped to the caller's organization — including the ranked search, which
 is hand-written SQL and therefore carries its own tenant filter.
 
+## The dashboard
+
+An operator console for everything above: runs, agents, tools, MCP servers, memory and
+usage.
+
+```powershell
+cd frontend/agenvory-dashboard
+```
+
+```powershell
+npm install
+```
+
+```powershell
+npm run dev
+```
+
+Then open `http://localhost:3000`, with the API and the Worker both running. The
+dashboard talks to `http://localhost:5080` by default; point it elsewhere with
+`NEXT_PUBLIC_API_BASE_URL` in `.env.local`, and add that origin to the API's
+`Dashboard__AllowedOrigins` or the browser will refuse the responses.
+
+Start a run from the Runs page and it opens the run's own page, which subscribes to a
+SignalR hub and shows each agent starting and finishing as it happens. Progress travels
+from the Worker to the API over PostgreSQL `LISTEN`/`NOTIFY`, so there is no broker to
+deploy — and because that feed is lossy by design, the page polls as well. What you see is
+always backed by an HTTP read, never by the notification alone.
+
+A memory recorded by an agent is shown as unverified wherever it appears, the agents page
+lists effective tool permissions rather than declared ones, and a cost the API could not
+calculate reads "not priced" instead of $0.00. The console is meant to tell you what is
+actually true.
+
+**It has no login.** Until Milestone 11 the API serves one configured organization and
+authenticates nobody, so anyone who can reach it can do anything it offers. Every page
+says so in the header. Run it on localhost.
+
 ## Status
 
-Milestones 1-9 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+Milestones 1-10 of 12 complete: the Clean Architecture skeleton, a Claude provider with
 validated configuration and cost tracking, seven agents runnable individually, an
 orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
 loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
 data layer, and the Claude tool-use loop with per-agent permissions, schema validation
 an audit trail, MCP integrations that bring external tool servers through that same
 gate, background execution on a durable PostgreSQL queue with lease-based recovery, and
-long-term memory that agents recall across runs. Milestone 10 is the Next.js frontend.
+long-term memory that agents recall across runs, and a Next.js console with live run
+progress. Milestone 11 is authentication — until it lands, the API has no login and
+serves one configured organization.
 
 Secrets live in `.env` and environment variables only. Never commit an API key.

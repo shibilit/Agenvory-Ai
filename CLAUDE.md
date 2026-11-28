@@ -13,11 +13,16 @@ Built to become a multi-tenant SaaS product.
 | Backend   | .NET 10, ASP.NET Core Web API, C# |
 | AI        | Anthropic Claude Messages API, tool use, MCP C# SDK |
 | Data      | PostgreSQL 17, EF Core 10, Npgsql, JSONB |
-| Frontend  | Next.js, TypeScript, Tailwind, shadcn/ui, React Flow, SignalR client |
+| Frontend  | Next.js 16, React 19, TypeScript 5.9, Tailwind 4, shadcn/ui, React Flow, SignalR client |
 | Infra     | Docker, Redis (when needed), background Worker, Serilog, OpenTelemetry |
 
 Pin package versions to the `10.x` line. EF Core 11 / Microsoft.Extensions 11 require
 .NET 11 and will not restore against this solution.
+
+The dashboard pins **TypeScript 5.9**, not the 7.x that npm now serves as `latest`.
+TypeScript 7 is the native rewrite, and putting a brand-new compiler under Next's type
+plugin and `eslint-config-next` buys nothing this project needs. Same reasoning as the
+`10.x` pin above; revisit it deliberately, not by running `npm update`.
 
 ## Architecture — Clean Architecture, strictly enforced
 
@@ -40,7 +45,7 @@ Rules:
 
 ## Current state
 
-Milestones 1-9 are complete. M1: solution, seven projects, references, EF Core
+Milestones 1-10 are complete. M1: solution, seven projects, references, EF Core
 packages, `AppDbContext`, core entities, `/health` and `/api/v1/ping`. M2: the
 `ClaudeProvider` on the official Anthropic .NET SDK, validated options, DI wiring,
 usage tracking with cost estimation, `POST /api/v1/ai/complete`, and a fake provider
@@ -57,7 +62,8 @@ per-agent grants. M8: background execution — a durable PostgreSQL queue, a Wor
 claims and executes runs, lease-based recovery, idempotent accept and cooperative
 cancellation. M9: memory — a ranked PostgreSQL full-text search over tenant-scoped
 memories, recalled once per run into every agent's prompt with its provenance, two
-memory tools through the existing gate, and the memory endpoints.
+memory tools through the existing gate, and the memory endpoints. M10: the Next.js
+dashboard, live run progress over PostgreSQL LISTEN/NOTIFY into a SignalR hub, and CORS.
 
 | # | Milestone | Status |
 | - | --------- | ------ |
@@ -70,8 +76,8 @@ memory tools through the existing gate, and the memory endpoints.
 | M7 | MCP integrations | Done |
 | M8 | Background workers | Done |
 | M9 | Memory | Done |
-| M10 | Next.js frontend | Next |
-| M11 | Authentication | Pending |
+| M10 | Next.js frontend | Done |
+| M11 | Authentication | Next |
 | M12 | Deployment | Pending |
 
 Implement one milestone at a time. Do not generate several modules at once.
@@ -341,6 +347,89 @@ The memory tools need the run's `ITenantContext`, so they are **scoped**, and
 tool. A singleton tool making its own scope would find the tenant unset, which is how a
 memory lands in the wrong organization. Also: naming the namespace `Memory` shadowed the
 `Memory` entity across all of Infrastructure, hence `Memories`.
+
+## The dashboard
+
+`frontend/agenvory-dashboard`, a Next.js 16 App Router app. Six pages: runs (list, start,
+detail), agents, tools, MCP, memory, usage. Dark by default, because this is a console
+that sits open beside a terminal.
+
+Scaffolded by hand rather than with `create-next-app`, and the shadcn/ui primitives in
+`components/ui` are written in place rather than pulled by its CLI. `components.json` is
+there, so `npx shadcn add <component>` still works for anything new.
+
+### It is a client, not a second backend
+
+Every page is a client component calling the API over CORS. No server components fetching
+on the dashboard's behalf, no Next route handlers proxying. The SignalR hub needs a direct
+connection anyway, so proxying the REST calls would mean two paths to the same origin and
+two places for a base URL to be wrong.
+
+`lib/types.ts` mirrors `API/Contracts/` by hand rather than generating from
+`/openapi/v1.json`: a generator would have to run before every build and produce a second
+artefact to review, for about a dozen types that change once per milestone. The cost is
+that they can drift, so the views render defensively.
+
+Two hooks carry the weight:
+
+- `useApi` — **a refresh never clears `data`.** A dashboard that blanks to skeletons on
+  every poll is unreadable, and the run page would flash on every progress event. It
+  takes a primitive `key`, not a dependency array, because React's compiler rules require
+  a literal dependency list.
+- `useRunProgress` — subscribes to one run. Its state is **tagged with the run id and
+  derived**, never reset in an effect, because clearing state synchronously inside an
+  effect is the cascading re-render the compiler rules reject.
+
+### Live progress
+
+`POST /runs` returns immediately and the Worker executes the run, so the API cannot report
+progress from the request that accepted it. The chain is:
+
+```
+AgentOrchestrator -> IRunProgressSink -> pg_notify
+                                      -> PostgresRunProgressListener (LISTEN)
+                                      -> RunProgressBroadcaster -> RunHub -> browser
+```
+
+**PostgreSQL LISTEN/NOTIFY, not a Redis backplane.** Postgres is already a hard dependency
+and the run row already *is* the job; adding a broker so a browser can show a spinner
+would be another thing to deploy, monitor and lose messages in.
+
+**The feed is lossy, deliberately.** `NOTIFY` delivers nothing to a listener that is not
+connected, and nothing is replayed. That is acceptable only because the durable record is
+`agent_runs` — which is why `RunProgress.Detail` carries a notification line and *never*
+an agent's output. Shipping a deliverable down this channel would make a dropped message a
+lost result. A unit test pins that.
+
+Three consequences, each one a bug that was actually hit:
+
+- **The run page polls every 5s as well as subscribing.** A run that fails fast finishes
+  between the page's first HTTP read and its subscription, publishing `Finished` to
+  nobody — the page then showed `Running` with a live badge indefinitely. Progress makes
+  the page quick; the poll makes it correct.
+- **The hub serializes enums as names.** Default SignalR JSON options sent `4` where the
+  dashboard's contract says `"TaskFinished"`, so the Live feed rendered bare digits. The
+  NOTIFY payload already used names; now both hops agree.
+- **`onreconnected` re-invokes `Watch`.** Group membership is per connection id and does
+  not survive a reconnect, so without it the page comes back and hears nothing.
+
+`RunProgressBroadcaster` is the **single** consumer of `IRunProgressStream`: a channel
+hands each message to exactly one reader, so a second consumer would quietly take half the
+events. It fans out to one SignalR group per run.
+
+The listener's channel is bounded and **drop-oldest** — on a progress feed the newest
+message is the one worth keeping, and blocking instead would stall every organization
+behind one wedged consumer.
+
+### CORS, and the gap it does not close
+
+`Dashboard__AllowedOrigins` is a real list, never a wildcard: `AllowAnyOrigin` cannot be
+combined with `AllowCredentials`, which the SignalR handshake uses and M11 will need.
+
+**`RunHub` has no authorization.** Until M11 there is no authenticated principal to check,
+so any caller who can reach the hub can watch any run id. The mitigation today is
+deployment, not code. The header on every page says `no auth · single tenant` rather than
+letting the UI imply otherwise.
 
 ## Persistence
 
@@ -626,6 +715,16 @@ dotnet run --project src/Agenvory.Worker
 docker compose up -d postgres
 ```
 
+The dashboard, from `frontend/agenvory-dashboard`:
+
+```powershell
+npm install
+npm run dev        # http://localhost:3000
+npm run typecheck
+npm run lint
+npm run build
+```
+
 Migrations (once entity configurations exist):
 
 ```powershell
@@ -637,7 +736,10 @@ dotnet ef database update --project src/Agenvory.Infrastructure --startup-projec
 
 ```
 src/Agenvory.{Domain,Application,Infrastructure,API,Worker,UnitTests,IntegrationTests}
-frontend/agenvory-dashboard   Next.js app (M10)
+frontend/agenvory-dashboard   Next.js dashboard
+  src/app/                    one folder per page, App Router
+  src/components/ui/          shadcn/ui primitives, written in place
+  src/lib/                    api client, contracts, hooks, formatting
 docs/                         architecture.md, database.md, database.sql, api.md
 docker/                       Dockerfiles (M12)
 docker-compose.yml            local Postgres today, API + Worker later

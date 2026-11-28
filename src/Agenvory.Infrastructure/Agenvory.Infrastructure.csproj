@@ -28,4 +28,19 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!--
+    The run-progress wire format is internal: its channel name and payload cap are
+    implementation details of how the Worker talks to the API, not something a caller
+    should bind to. The integration test has to assert on both, so it is let in here
+    rather than the type being made public for a test's convenience.
+  -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Agenvory.IntegrationTests</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Agenvory.UnitTests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
 </Project>

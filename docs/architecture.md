@@ -9,13 +9,20 @@ Next.js frontend  ->  ASP.NET Core API  ->  Application layer  ->  Domain layer
                                                                  -> MCP tools
                           Background Worker (durable execution)
                           Memory: ranked full-text recall into every prompt
+                          Progress: Worker --NOTIFY--> API --SignalR--> browser
 ```
 
 The API accepts a request, writes the run as `Queued` and returns its id. It never
 blocks on a long-running agent workflow. The Worker claims queued runs and executes
 them. The queue is the `agent_runs` table itself — the run row is the job, so claiming
-work and recording its result happen in one transaction against one row. Progress
-reaches the browser over SignalR (Milestone 10); until then, poll the run.
+work and recording its result happen in one transaction against one row.
+
+Progress reaches the browser over SignalR. Because runs execute in the Worker and the hub
+lives in the API, events cross the process boundary over PostgreSQL `LISTEN`/`NOTIFY`
+rather than a message broker — Postgres is already a hard dependency, and the feed is
+cosmetic. It is therefore lossy: nothing is replayed to a client that was not connected,
+so the dashboard also polls while a run is unfinished, and the durable record stays
+`agent_runs`.
 
 ## Projects
 
@@ -28,6 +35,7 @@ reaches the browser over SignalR (Milestone 10); until then, poll the run.
 | Agenvory.Worker | Background execution of queued runs |
 | Agenvory.UnitTests | Domain and application unit tests |
 | Agenvory.IntegrationTests | API and database integration tests |
+| agenvory-dashboard | Next.js operator console (separate origin, talks over CORS) |
 
 ## Dependency rule
 

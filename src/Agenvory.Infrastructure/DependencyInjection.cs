@@ -6,6 +6,7 @@ using Agenvory.Infrastructure.AI.Claude;
 using Agenvory.Infrastructure.Mcp;
 using Agenvory.Infrastructure.Memories;
 using Agenvory.Infrastructure.Persistence;
+using Agenvory.Infrastructure.Progress;
 using Agenvory.Infrastructure.Queue;
 using Agenvory.Infrastructure.Repositories;
 using Agenvory.Infrastructure.Tools;
@@ -109,6 +110,16 @@ public static class DependencyInjection
         services.AddScoped<IMemoryService, PostgresMemoryService>();
 
         services.AddAgenvoryRunDispatcher(configuration);
+
+        // Run progress travels between processes over PostgreSQL LISTEN/NOTIFY: the
+        // Worker publishes, the API listens. Both halves are registered in both hosts
+        // because the registration is shared, and neither costs anything unused — the
+        // publisher opens a connection only when a run reports, and the listener only
+        // when something calls ListenAsync, which only the API does.
+        services.AddSingleton<IRunProgressSink, PostgresRunProgressPublisher>();
+        services.AddSingleton<PostgresRunProgressListener>();
+        services.AddSingleton<IRunProgressStream>(serviceProvider =>
+            serviceProvider.GetRequiredService<PostgresRunProgressListener>());
 
         return services;
     }

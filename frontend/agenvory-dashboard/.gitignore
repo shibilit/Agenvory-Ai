@@ -1,0 +1,10 @@
+node_modules/
+.next/
+out/
+build/
+next-env.d.ts
+*.tsbuildinfo
+
+# Local overrides. .env.local.example is committed; this is not.
+.env.local
+.env*.local

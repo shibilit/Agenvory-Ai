@@ -3,7 +3,7 @@
 Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
 validation on input, a consistent error shape and correct HTTP status codes.
 
-## Live today (Milestones 1-9)
+## Live today (Milestones 1-10)
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
@@ -27,6 +27,7 @@ validation on input, a consistent error shape and correct HTTP status codes.
 | GET | `/api/v1/memories/{id}` | One memory, including an expired one |
 | POST | `/api/v1/memories` | Record a memory, attributed to the operator |
 | DELETE | `/api/v1/memories/{id}` | Delete a memory outright |
+| WS | `/hubs/runs` | SignalR hub carrying live run progress |
 
 OpenAPI document in development: `/openapi/v1.json`.
 
@@ -447,3 +448,44 @@ Search and the default listing both skip expired memories. `?includeExpired=true
 listing shows them with `"expired": true`, because expiry stops a memory being recalled
 without deleting the record of what an agent was once told. `DELETE` is the other thing
 — for a memory that should never have been stored.
+
+### The run hub
+
+`/hubs/runs` is a SignalR hub. A client calls `Watch(runId)` to join that run's group and
+receives `runProgress` messages:
+
+```json
+{
+  "runId": "5f94de14-5b92-404b-8903-e4006b2894c5",
+  "stage": "TaskFinished",
+  "taskId": "t1",
+  "agent": "researcher",
+  "status": "Completed",
+  "detail": "Find vendors",
+  "completedTasks": 1,
+  "totalTasks": 3,
+  "totalTokens": 4210,
+  "at": "2026-11-28T13:28:04.118Z"
+}
+```
+
+`stage` is one of `Started`, `Planning`, `Planned`, `TaskStarted`, `TaskFinished`,
+`Reviewing`, `Finished`, as a name rather than a number.
+
+Three properties a client has to be built around:
+
+- **Nothing is replayed.** Events published before a subscription existed are gone. Fetch
+  `GET /api/v1/runs/{id}` on connect, and treat progress as a signal to fetch again — not
+  as the data itself.
+- **`detail` is never an agent's output.** It is a short notification line. A deliverable
+  travels over HTTP, where losing a message is not possible.
+- **Poll as well.** A run that finishes between your first read and your subscription
+  publishes `Finished` to nobody. The dashboard polls every 5 seconds while a run is
+  unfinished for exactly this reason.
+
+Subscribing is all a client can do here; starting and cancelling runs stay on the HTTP
+endpoints, where validation and the audit trail live.
+
+**There is no authorization on this hub yet.** Until Milestone 11 the API has no
+authenticated principal, so any caller who can reach it can watch any run id. The control
+today is `Dashboard__AllowedOrigins` and the fact that this is a localhost deployment.

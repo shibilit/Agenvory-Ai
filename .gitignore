@@ -492,3 +492,6 @@ out/
 
 # Agent workspace (file tools sandbox)
 .agenvory-workspace/
+
+# Claude Code per-machine settings. .claude/launch.json is shared, so it is not ignored.
+.claude/settings.local.json

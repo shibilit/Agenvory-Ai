@@ -19,6 +19,7 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
     private readonly TaskPlanValidator _validator;
     private readonly OrchestratorOptions _options;
     private readonly IMemoryService? _memory;
+    private readonly IRunProgressSink? _progress;
     private readonly ILogger<AgentOrchestrator> _logger;
 
     /// <param name="memory">
@@ -26,18 +27,55 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
     /// exactly as it did before memory existed — recall is an addition to a run, not a
     /// dependency of one.
     /// </param>
+    /// <param name="progress">
+    /// Optional. Null means nobody is being told what the run is doing, which changes
+    /// nothing about what it does.
+    /// </param>
     public AgentOrchestrator(
         IAgentRegistry registry,
         TaskPlanValidator validator,
         IOptions<OrchestratorOptions> options,
         ILogger<AgentOrchestrator> logger,
-        IMemoryService? memory = null)
+        IMemoryService? memory = null,
+        IRunProgressSink? progress = null)
     {
         _registry = registry;
         _validator = validator;
         _options = options.Value;
         _logger = logger;
         _memory = memory;
+        _progress = progress;
+    }
+
+    /// <summary>
+    /// Reports progress, and never lets reporting it matter.
+    /// </summary>
+    /// <remarks>
+    /// Every failure is swallowed at debug. A watcher that missed an update can re-read
+    /// the run; a run that failed because a notification could not be delivered has lost
+    /// work for no reason at all. Called from inside <c>Parallel.ForEachAsync</c>, so an
+    /// implementation has to be safe to call concurrently.
+    /// </remarks>
+    private async Task ReportAsync(RunProgress progress, CancellationToken cancellationToken)
+    {
+        if (_progress is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _progress.PublishAsync(progress, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The run is being cancelled; it is not this method's business to say so.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex, "Could not publish {Stage} for run {RunId}.", progress.Stage, progress.RunId);
+        }
     }
 
     public Task<PlanResult> PlanAsync(
@@ -215,7 +253,24 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         Stopwatch stopwatch,
         CancellationToken cancellationToken)
     {
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.Started,
+                Status: nameof(RunStatus.Running),
+                Detail: "A worker picked up this run."),
+            cancellationToken);
+
         state.RecalledMemories = await RecallAsync(state, cancellationToken);
+
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.Planning,
+                Agent: AgentNames.Planner,
+                Status: nameof(RunStatus.Running),
+                Detail: state.RecalledMemories is { Count: > 0 } recalled
+                    ? $"Planning, with {recalled.Count} recalled memories."
+                    : "Planning."),
+            cancellationToken);
 
         var plan = await PlanAsync(
             state.UserRequest, state.RunId, state.RecalledMemories, cancellationToken);
@@ -256,6 +311,16 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
             "Run {RunId}: executing {TaskCount} tasks across {LevelCount} levels.",
             state.RunId, plan.Plan.Tasks.Count, levels.Count);
 
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.Planned,
+                Status: nameof(RunStatus.Running),
+                Detail: $"{plan.Plan.Tasks.Count} tasks across {levels.Count} levels.",
+                CompletedTasks: 0,
+                TotalTasks: plan.Plan.Tasks.Count,
+                TotalTokens: state.TotalTokens),
+            cancellationToken);
+
         foreach (var level in levels)
         {
             await Parallel.ForEachAsync(
@@ -266,6 +331,18 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
                     CancellationToken = cancellationToken,
                 },
                 async (task, token) => await RunTaskAsync(state, task, token));
+        }
+
+        if (state.Plan!.Tasks.Any(t => t.Agent == AgentNames.Reviewer))
+        {
+            await ReportAsync(
+                new RunProgress(
+                    state.RunId, RunStage.Reviewing,
+                    Agent: AgentNames.Reviewer,
+                    Status: nameof(RunStatus.Running),
+                    Detail: "Reviewing the deliverable.",
+                    TotalTokens: state.TotalTokens),
+                cancellationToken);
         }
 
         var reviewIterations = await RunReviewLoopAsync(state, cancellationToken);
@@ -294,6 +371,16 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
             "Run {RunId} finished as {Status} in {DurationMs}ms using {TotalTokens} tokens.",
             state.RunId, status, stopwatch.ElapsedMilliseconds, state.TotalTokens);
 
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.Finished,
+                Status: status.ToString(),
+                Detail: failureReason ?? "Finished.",
+                CompletedTasks: state.FinishedTaskCount,
+                TotalTasks: state.Plan?.Tasks.Count,
+                TotalTokens: state.TotalTokens),
+            cancellationToken);
+
         return state.ToResult(
             status, stopwatch.ElapsedMilliseconds, failureReason, reviewIterations);
     }
@@ -310,10 +397,13 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         {
             // Running a task whose inputs never arrived would produce confident output
             // built on nothing.
-            state.Record(new TaskExecution(
-                task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
-                string.Empty,
-                $"Skipped: depends on {string.Join(", ", blockers)}, which did not complete."));
+            await RecordAndReportAsync(
+                state,
+                new TaskExecution(
+                    task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
+                    string.Empty,
+                    $"Skipped: depends on {string.Join(", ", blockers)}, which did not complete."),
+                cancellationToken);
 
             return;
         }
@@ -322,19 +412,62 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         {
             state.BudgetExhausted = true;
 
-            state.Record(new TaskExecution(
-                task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
-                string.Empty,
-                $"Skipped: the run reached its {_options.TotalTokenBudget}-token budget."));
+            await RecordAndReportAsync(
+                state,
+                new TaskExecution(
+                    task.Id, task.Agent, task.Description, ExecutionStatus.Skipped, order,
+                    string.Empty,
+                    $"Skipped: the run reached its {_options.TotalTokenBudget}-token budget."),
+                cancellationToken);
 
             return;
         }
+
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.TaskStarted,
+                TaskId: task.Id,
+                Agent: task.Agent,
+                Status: nameof(ExecutionStatus.Running),
+                Detail: task.Description,
+                CompletedTasks: state.FinishedTaskCount,
+                TotalTasks: state.Plan?.Tasks.Count,
+                TotalTokens: state.TotalTokens),
+            cancellationToken);
 
         var agent = _registry.Get(task.Agent);
         var execution = await ExecuteWithRetryAsync(
             state, task, agent, order, state.BuildPreviousResults(task), cancellationToken);
 
+        await RecordAndReportAsync(state, execution, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records a task's outcome, then reports it. In that order, always.
+    /// </summary>
+    /// <remarks>
+    /// A skipped task is reported too. "Nothing more happened" and "this task was
+    /// skipped because its dependency failed" look identical to a watcher otherwise, and
+    /// the second is the one worth seeing.
+    /// </remarks>
+    private async Task RecordAndReportAsync(
+        RunState state,
+        TaskExecution execution,
+        CancellationToken cancellationToken)
+    {
         state.Record(execution);
+
+        await ReportAsync(
+            new RunProgress(
+                state.RunId, RunStage.TaskFinished,
+                TaskId: execution.TaskId,
+                Agent: execution.Agent,
+                Status: execution.Status.ToString(),
+                Detail: execution.FailureReason ?? execution.Description,
+                CompletedTasks: state.FinishedTaskCount,
+                TotalTasks: state.Plan?.Tasks.Count,
+                TotalTokens: state.TotalTokens),
+            cancellationToken);
     }
 
     private async Task<TaskExecution> ExecuteWithRetryAsync(
@@ -533,6 +666,14 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         public ConcurrentDictionary<string, TaskExecution> Executions { get; } = new();
 
         public int TotalTokens => _inputTokens + _outputTokens;
+
+        /// <summary>
+        /// Plan tasks that have reached an outcome. Excludes the planning call, which is
+        /// recorded as an execution but is not one of the plan's tasks — counting it
+        /// would report progress of 1 before any task had run.
+        /// </summary>
+        public int FinishedTaskCount =>
+            Executions.Keys.Count(id => id != PlanningTaskId);
 
         public int NextOrder() => Interlocked.Increment(ref _order);
 

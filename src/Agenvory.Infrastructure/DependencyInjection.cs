@@ -1,8 +1,10 @@
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Memories;
 using Agenvory.Application.Tools;
 using Agenvory.Infrastructure.AI;
 using Agenvory.Infrastructure.AI.Claude;
 using Agenvory.Infrastructure.Mcp;
+using Agenvory.Infrastructure.Memories;
 using Agenvory.Infrastructure.Persistence;
 using Agenvory.Infrastructure.Queue;
 using Agenvory.Infrastructure.Repositories;
@@ -99,6 +101,13 @@ public static class DependencyInjection
         services.AddScoped<IUsageTracker, DatabaseUsageTracker>();
         services.AddScoped<IRunQueue, PostgresRunQueue>();
 
+        services.AddOptions<MemoryOptions>()
+            .Bind(configuration.GetSection(MemoryOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        services.AddScoped<IMemoryService, PostgresMemoryService>();
+
         services.AddAgenvoryRunDispatcher(configuration);
 
         return services;
@@ -155,9 +164,21 @@ public static class DependencyInjection
         services.AddSingleton<ITool, FileReadTool>();
         services.AddSingleton<ITool, FileWriteTool>();
 
+        // Scoped, unlike the file tools: these reach the database through the memory
+        // service, and the organization a write lands in comes from the scope's
+        // ITenantContext. A singleton tool would have to make its own scope, where the
+        // tenant is unset -- which is how a memory ends up in the wrong organization, or
+        // more likely how the write throws.
+        services.AddScoped<ITool, MemorySearchTool>();
+        services.AddScoped<ITool, MemoryWriteTool>();
+
         services.AddAgenvoryMcp(configuration);
 
-        services.AddSingleton<IToolRegistry, ToolRegistry>();
+        // Scoped, because a scoped tool is now registered and a singleton registry cannot
+        // hold one. Rebuilding its lookup per scope is a dictionary of a dozen entries;
+        // the MCP tool source stays a singleton, so discovered tools are still discovered
+        // once per connection rather than once per request.
+        services.AddScoped<IToolRegistry, ToolRegistry>();
 
         // Scoped: the recorder it writes through holds a database context.
         services.AddScoped<IToolExecutor, ToolExecutor>();

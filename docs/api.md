@@ -3,7 +3,7 @@
 Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
 validation on input, a consistent error shape and correct HTTP status codes.
 
-## Live today (Milestones 1-8)
+## Live today (Milestones 1-9)
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
@@ -22,6 +22,11 @@ validation on input, a consistent error shape and correct HTTP status codes.
 | GET | `/api/v1/usage` | Token and estimated-cost totals by model |
 | GET | `/api/v1/tools` | The registered tools and their input schemas |
 | GET | `/api/v1/mcp` | Configured MCP servers, their tools and who may use them |
+| GET | `/api/v1/memories` | Stored memories, newest first |
+| GET | `/api/v1/memories/search` | Ranked search, exactly as a run's recall sees it |
+| GET | `/api/v1/memories/{id}` | One memory, including an expired one |
+| POST | `/api/v1/memories` | Record a memory, attributed to the operator |
+| DELETE | `/api/v1/memories/{id}` | Delete a memory outright |
 
 OpenAPI document in development: `/openapi/v1.json`.
 
@@ -401,3 +406,44 @@ log.
 
 `grantedTo` is the permission; appearing in `tools` is only exposure. No agent can call
 an MCP tool until a grant names it.
+
+### Memory
+
+`GET /api/v1/memories/search?q=...` is the endpoint that matters most here: it runs the
+same ranked search a run's recall runs, so it answers "what would an agent be told if
+someone asked this?" without starting a run.
+
+```json
+{
+  "query": "gym software pricing in Kochi",
+  "count": 2,
+  "matches": [
+    {
+      "memory": {
+        "id": "ec760187-d3ae-416d-9b7f-681427726a06",
+        "content": "Gym management software in Kochi typically costs 8000 to 12000 rupees a month per location.",
+        "category": "pricing",
+        "source": "Operator",
+        "createdByRunId": null,
+        "expiresAt": null,
+        "expired": false,
+        "createdAt": "2026-11-28T07:41:12.918Z"
+      },
+      "rank": 0.172246
+    }
+  ]
+}
+```
+
+`source` is the provenance: `Operator`, `Agent` or `System`. An `Agent` memory was
+written by a model during a run and confirmed by nobody — the prompt that receives it
+says so in words, and so should anything built on this endpoint.
+
+`POST /api/v1/memories` takes `content`, and optionally `category`, `metadata` (JSON) and
+`expiresAt`. It does **not** take `source`: everything recorded here is attributed to the
+operator, because provenance a writer can choose is not provenance.
+
+Search and the default listing both skip expired memories. `?includeExpired=true` on the
+listing shows them with `"expired": true`, because expiry stops a memory being recalled
+without deleting the record of what an agent was once told. `DELETE` is the other thing
+— for a memory that should never have been stored.

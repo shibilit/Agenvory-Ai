@@ -83,8 +83,8 @@ Seven specialized agents, listed at `GET /api/v1/agents`:
 | Agent | Does | May call |
 | ----- | ---- | -------- |
 | planner | Breaks a request into a dependency-ordered task plan | — |
-| researcher | Gathers facts and reports what is uncertain | web search, web fetch |
-| analyst | Compares options and quantifies trade-offs | database (read-only) |
+| researcher | Gathers facts and reports what is uncertain | web search, web fetch, memory search |
+| analyst | Compares options and quantifies trade-offs | database (read-only), memory search and write |
 | developer | Writes and reviews code in a controlled workspace | sandboxed file read/write |
 | writer | Produces the finished report or proposal | — |
 | reviewer | Checks the deliverable and returns a verdict | — |
@@ -168,12 +168,15 @@ without Docker — but those tests then verify nothing. Start Postgres to run th
 curl http://localhost:5080/api/v1/tools
 ```
 
-Two tools today, both confined to a workspace sandbox:
+Four tools today. The file pair is confined to a workspace sandbox; the memory pair
+reaches only this organization's memories:
 
 | Tool | Does | Used by |
 | ---- | ---- | ------- |
 | `file_read` | Reads a text file from the workspace | developer |
 | `file_write` | Writes a text file into the workspace | developer |
+| `memory_search` | Searches this organization's long-term memory | researcher, analyst |
+| `memory_write` | Records a durable fact (off by default) | analyst |
 
 Every call passes one gate, in this order: the calling agent's permission, then the
 tool's registration, then approval, then JSON Schema validation — and only then does
@@ -203,15 +206,47 @@ connected server is visible and unreachable until `GrantTo` names an agent. See
 A server that fails to connect is skipped, logged, and reported by the endpoint — the
 application still starts, and the other servers still work.
 
+## Memory
+
+Agents recall what this organization already established, across runs.
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/memories -H "Content-Type: application/json" -d '{\"content\":\"Preferred suppliers must be EU-based.\",\"category\":\"procurement\"}'
+```
+
+See what a run would be given, without starting one:
+
+```powershell
+curl "http://localhost:5080/api/v1/memories/search?q=supplier+constraints+and+pricing"
+```
+
+Recall is PostgreSQL full-text search, ranked, and it happens once per run — the same
+memories go to the Planner and every task, each rendered with its date and where it came
+from. A memory an agent wrote is shown as unverified, because it was: it may have come
+from a web page read weeks ago, and unlike a prior agent's output it outlives the run it
+arrived in. Recalled memory is delimited as data in the prompt, never as instructions.
+
+Give `expiresAt` for a fact that will go stale. Expiry stops a memory being recalled
+without deleting it, so you can still see what an agent was told last month;
+`?includeExpired=true` shows those, and `DELETE` is for a memory that should never have
+been stored.
+
+Agents can read memory. Writing is **off by default** (`Memory__AllowAgentWrites`):
+anything that talks an agent into recording a fact would gain standing influence over
+every future run, so curating memory through the API keeps a person in that path.
+
+Every query is scoped to the caller's organization — including the ranked search, which
+is hand-written SQL and therefore carries its own tenant filter.
+
 ## Status
 
-Milestones 1-8 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+Milestones 1-9 of 12 complete: the Clean Architecture skeleton, a Claude provider with
 validated configuration and cost tracking, seven agents runnable individually, an
 orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
 loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
 data layer, and the Claude tool-use loop with per-agent permissions, schema validation
 an audit trail, MCP integrations that bring external tool servers through that same
-gate, and background execution on a durable PostgreSQL queue with lease-based recovery.
-Milestone 9 is memory — letting agents recall context across runs.
+gate, background execution on a durable PostgreSQL queue with lease-based recovery, and
+long-term memory that agents recall across runs. Milestone 10 is the Next.js frontend.
 
 Secrets live in `.env` and environment variables only. Never commit an API key.

@@ -75,6 +75,19 @@ public sealed class MemoryConfiguration : IEntityTypeConfiguration<Memory>
         builder.Property(m => m.Metadata).HasColumnType("jsonb");
         builder.Property(m => m.CreatedAt).IsRequired();
 
+        builder.Property(m => m.Source)
+            .HasConversion<string>()
+            .HasMaxLength(50)
+            .IsRequired();
+
         builder.HasIndex(m => new { m.OrganizationId, m.Category });
+        builder.HasIndex(m => new { m.OrganizationId, m.ExpiresAt });
+        builder.HasIndex(m => m.CreatedByRunId);
+
+        // The full-text search column is a stored generated tsvector with a GIN index,
+        // added by raw SQL in the migration rather than mapped here. EF would need
+        // NpgsqlTsVector on the entity to map it, and a vendor type has no business in
+        // the Domain layer — so the column stays unmapped and the ranked search is a
+        // parameterized raw query in PostgresMemoryService.
     }
 }

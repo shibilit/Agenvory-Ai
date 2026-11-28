@@ -61,4 +61,6 @@ public static class ToolNames
     public const string DatabaseQuery = "database_query";
     public const string HttpRequest = "http_request";
     public const string SendEmail = "send_email";
+    public const string MemorySearch = "memory_search";
+    public const string MemoryWrite = "memory_write";
 }

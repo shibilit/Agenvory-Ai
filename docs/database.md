@@ -33,7 +33,7 @@ tracking.
 | tools | Registered tools and their input schemas |
 | agent_tools | Per-agent tool permissions |
 | tool_executions | Tool invocation audit records |
-| memories | Persistent contextual memory |
+| memories | Persistent contextual memory, with provenance, expiry and a full-text index |
 | usage_records | Token counts and estimated cost |
 | approvals | Human approval requests for sensitive actions |
 

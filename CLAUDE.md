@@ -40,7 +40,7 @@ Rules:
 
 ## Current state
 
-Milestones 1-8 are complete. M1: solution, seven projects, references, EF Core
+Milestones 1-9 are complete. M1: solution, seven projects, references, EF Core
 packages, `AppDbContext`, core entities, `/health` and `/api/v1/ping`. M2: the
 `ClaudeProvider` on the official Anthropic .NET SDK, validated options, DI wiring,
 usage tracking with cost estimation, `POST /api/v1/ai/complete`, and a fake provider
@@ -55,7 +55,9 @@ tool-execution audit trail. M7: MCP integrations — remote tool servers present
 ordinary tools through the same gate, namespaced names, per-server exposure and
 per-agent grants. M8: background execution — a durable PostgreSQL queue, a Worker that
 claims and executes runs, lease-based recovery, idempotent accept and cooperative
-cancellation.
+cancellation. M9: memory — a ranked PostgreSQL full-text search over tenant-scoped
+memories, recalled once per run into every agent's prompt with its provenance, two
+memory tools through the existing gate, and the memory endpoints.
 
 | # | Milestone | Status |
 | - | --------- | ------ |
@@ -67,8 +69,8 @@ cancellation.
 | M6 | Tool calling | Done |
 | M7 | MCP integrations | Done |
 | M8 | Background workers | Done |
-| M9 | Memory | Next |
-| M10 | Next.js frontend | Pending |
+| M9 | Memory | Done |
+| M10 | Next.js frontend | Next |
 | M11 | Authentication | Pending |
 | M12 | Deployment | Pending |
 
@@ -232,6 +234,113 @@ wrong with the work, and the lease would return it anyway.
 
 `AwaitingApproval` exists in `RunStatus` but nothing sets it yet; the approval workflow
 is still unbuilt.
+
+## Memory
+
+`Application/Memories/` holds the options, `Infrastructure/Memories/` the service and the
+two tools. One contract, `IMemoryService`: remember, recall, list, find, forget.
+
+Memory is the first feature here where **output from one run becomes input to the next**,
+and that is what every decision below is about.
+
+### Recall is PostgreSQL full-text search
+
+`memories.search_vector` is a **stored generated `tsvector`** with a GIN index, added by
+raw SQL in the migration rather than mapped by EF. Generated, so PostgreSQL recomputes it
+on every write and it cannot drift out of step with the row the way a trigger-maintained
+column can. Unmapped, because mapping it needs `NpgsqlTsVector` on the entity, and a
+vendor type has no business in Domain. Content is weighted above category.
+
+Not vectors. Semantic search is Version 2 in the blueprint; full-text search needs no
+embedding model, no second store and no per-write API call, and it is already in the
+database this project depends on.
+
+Because the column is unmapped, it is **not in `AppDbContextModelSnapshot`**. EF leaves
+alone what it does not know about, so a later `migrations add` will not try to drop it —
+but a schema created any way other than by running the migrations would not have it, and
+every recall would then fail. The test fixture applies migrations, which is why
+`MemoryRecallTests` exercises the real ranking at all.
+
+Three things about `PostgresMemoryService.SearchSql` are load-bearing:
+
+- **The tenant filter is written out by hand.** The global query filter constrains LINQ,
+  and this is not LINQ — `organization_id = $1` is the only thing keeping one
+  organization's memories out of another's prompts. An integration test asserts it.
+- **`websearch_to_tsquery`, not `to_tsquery`.** The query text is a user request or
+  something a model composed, so it will contain quotes, colons and ampersands.
+  `to_tsquery` throws on those; `websearch_to_tsquery` does not.
+- **The `&` operators are rewritten to `|`.** Every `*_to_tsquery` ANDs its terms, so
+  recalling against a forty-word request would demand a memory containing all forty words
+  and return nothing. `ts_rank` then does the real work. Verified live: an eighteen-word
+  request returned the two relevant memories of four and ranked the better one first.
+
+A blank query returns the most recent memories — a run with nothing to search on should
+still see standing facts. A query that *has* terms and matches nothing returns nothing;
+falling back there would feed a prompt facts with no bearing on it.
+
+### Provenance and expiry
+
+`MemorySource` is `Operator`, `Agent` or `System`, and `ClaudeAgent.Describe` renders it
+in **words** — "written by an agent in an earlier run, unverified" — because `Agent` on
+its own tells a model nothing. Without that, every memory arrives equally authoritative
+and a guess an agent recorded three runs ago gets quoted back as fact. An unrecognized
+stored source reads as `Agent`: guessing *upwards* would mean unverified text presented as
+established.
+
+`ExpiresAt` is applied **when reading**, never by deleting rows, so an expired memory
+stays auditable — you can still see what an agent was told last month. `ForgetAsync` is
+the other thing: for a memory that should never have been stored.
+
+### Recall reaches agents as untrusted data
+
+`AgentContext.RecalledMemories` renders as a delimited `<recalled_memory>` section, and
+`UntrustedContentGuard` now names it. A memory may have originated in a web page read
+weeks ago, and unlike `<previous_results>` it **outlives the run it came from**.
+
+Recalled **once per run**, in `AgentOrchestrator.RecallAsync`, and the same list goes to
+the Planner and every task. Per-task recall would multiply the queries and give each step
+a different view of what the organization knows. The Planner gains most: knowing a
+competitor list was compiled last month is the difference between a plan that researches
+it again and one that does not. `POST /runs/plan` passes nothing, so a plan preview stays
+one model call and no database read.
+
+**A failed recall does not fail the run.** Recall makes a run better informed; it is not
+an input the run cannot proceed without. It is logged at warning, not swallowed.
+
+### The tools
+
+`memory_search` is read-only and granted to the researcher and the analyst.
+
+`memory_write` is **refused unless `Memory:AllowAgentWrites` is on, and it is off by
+default**. Text that talks an agent into writing a memory buys standing influence over
+every later run in that organization — a prompt injection with a far longer life than the
+run it arrived in. The gate is configuration rather than `RequiresApproval` on purpose:
+approval is for effects outside this system and the approval workflow does not exist, so
+declaring it approval-gated would mean a tool refused on every call. A default-off switch,
+with every write carrying `Agent` and its run id, is a control that works today. Granted
+to the analyst alone — the agent that reaches durable conclusions.
+
+Both go through `ToolExecutor` unchanged: same permission check, same schema validation,
+same audit row.
+
+### Bounds
+
+`MemoryOptions`: `Enabled`, `AllowAgentWrites`, `MaxRecallResults`,
+`MaxRecallCharacters`, `MaxContentCharacters`. The character budget drops **whole
+memories** from the end of the ranked list, never half of one — a sentence that stops
+mid-fact is worse than one fact fewer. A caller asking for more than `MaxRecallResults`
+gets the ceiling, or the bound would be advisory.
+
+`Enabled` gates recall only, not `ListAsync`: switching memory off should stop memories
+reaching prompts while leaving an operator able to read and curate what is stored.
+
+### One thing this cost
+
+The memory tools need the run's `ITenantContext`, so they are **scoped**, and
+`IToolRegistry` had to become scoped with them — a singleton registry cannot hold a scoped
+tool. A singleton tool making its own scope would find the tenant unset, which is how a
+memory lands in the wrong organization. Also: naming the namespace `Memory` shadowed the
+`Memory` entity across all of Infrastructure, hence `Memories`.
 
 ## Persistence
 

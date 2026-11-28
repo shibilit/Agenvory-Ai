@@ -444,6 +444,14 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
 
+                    b.Property<Guid?>("CreatedByRunId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("created_by_run_id");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
                     b.Property<string>("Metadata")
                         .HasColumnType("jsonb")
                         .HasColumnName("metadata");
@@ -452,11 +460,23 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("organization_id");
 
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("source");
+
                     b.HasKey("Id")
                         .HasName("pk_memories");
 
+                    b.HasIndex("CreatedByRunId")
+                        .HasDatabaseName("ix_memories_created_by_run_id");
+
                     b.HasIndex("OrganizationId", "Category")
                         .HasDatabaseName("ix_memories_organization_id_category");
+
+                    b.HasIndex("OrganizationId", "ExpiresAt")
+                        .HasDatabaseName("ix_memories_organization_id_expires_at");
 
                     b.ToTable("memories", (string)null);
                 });

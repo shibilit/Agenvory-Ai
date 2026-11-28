@@ -35,7 +35,8 @@ public class McpEndpointTests : IClassFixture<AgenvoryApiFactory>
             .Select(tool => tool.GetProperty("name").GetString()!)
             .ToList();
 
-        Assert.Equal(["file_read", "file_write"], names);
+        Assert.Equal(
+            ["file_read", "file_write", "memory_search", "memory_write"], names);
         Assert.DoesNotContain(names, name => name.StartsWith("mcp__", StringComparison.Ordinal));
     }
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Memories;
 using Agenvory.Domain.Enums;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -17,23 +18,48 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
     private readonly IAgentRegistry _registry;
     private readonly TaskPlanValidator _validator;
     private readonly OrchestratorOptions _options;
+    private readonly IMemoryService? _memory;
     private readonly ILogger<AgentOrchestrator> _logger;
 
+    /// <param name="memory">
+    /// Optional. Null means this deployment has no memory store, and a run then behaves
+    /// exactly as it did before memory existed — recall is an addition to a run, not a
+    /// dependency of one.
+    /// </param>
     public AgentOrchestrator(
         IAgentRegistry registry,
         TaskPlanValidator validator,
         IOptions<OrchestratorOptions> options,
-        ILogger<AgentOrchestrator> logger)
+        ILogger<AgentOrchestrator> logger,
+        IMemoryService? memory = null)
     {
         _registry = registry;
         _validator = validator;
         _options = options.Value;
         _logger = logger;
+        _memory = memory;
     }
 
-    public async Task<PlanResult> PlanAsync(
+    public Task<PlanResult> PlanAsync(
         string userRequest,
         Guid? runId,
+        CancellationToken cancellationToken) =>
+        PlanAsync(userRequest, runId, recalled: null, cancellationToken);
+
+    /// <summary>
+    /// Produces the plan, optionally with this organization's recalled memories in front
+    /// of the Planner.
+    /// </summary>
+    /// <remarks>
+    /// The Planner is the agent that gains most from memory: knowing a competitor list was
+    /// already compiled last month is the difference between a plan that researches it
+    /// again and one that does not. The standalone <c>POST /runs/plan</c> endpoint passes
+    /// nothing, so a plan preview stays a single model call with no database read.
+    /// </remarks>
+    private async Task<PlanResult> PlanAsync(
+        string userRequest,
+        Guid? runId,
+        IReadOnlyList<StoredMemory>? recalled,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(userRequest);
@@ -43,7 +69,8 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
 
         var planner = _registry.Get(AgentNames.Planner);
         var plannerResult = await planner.ExecuteAsync(
-            AgentContext.ForRequest(userRequest, id), cancellationToken);
+            AgentContext.ForRequest(userRequest, id) with { RecalledMemories = recalled },
+            cancellationToken);
 
         stopwatch.Stop();
 
@@ -137,12 +164,61 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         }
     }
 
+    /// <summary>
+    /// Recalls what this organization knows that bears on the request. Once per run.
+    /// </summary>
+    /// <remarks>
+    /// A failure here is logged and the run continues without memory. Recall makes a run
+    /// better informed; it is not an input the run cannot proceed without, and failing a
+    /// request the model could have answered because a search query errored would be the
+    /// wrong trade. The run's output then simply reflects what it was given — which is why
+    /// the miss is logged at warning rather than swallowed quietly.
+    /// </remarks>
+    private async Task<IReadOnlyList<StoredMemory>?> RecallAsync(
+        RunState state,
+        CancellationToken cancellationToken)
+    {
+        if (_memory is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var matches = await _memory.RecallAsync(
+                new MemoryQuery(state.UserRequest), cancellationToken);
+
+            if (matches.Count == 0)
+            {
+                return null;
+            }
+
+            _logger.LogInformation(
+                "Run {RunId}: recalled {Count} memories.", state.RunId, matches.Count);
+
+            return matches.Select(m => m.Memory).ToList();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex, "Run {RunId}: memory recall failed; continuing without it.", state.RunId);
+            return null;
+        }
+    }
+
     private async Task<RunResult> ExecuteRunAsync(
         RunState state,
         Stopwatch stopwatch,
         CancellationToken cancellationToken)
     {
-        var plan = await PlanAsync(state.UserRequest, state.RunId, cancellationToken);
+        state.RecalledMemories = await RecallAsync(state, cancellationToken);
+
+        var plan = await PlanAsync(
+            state.UserRequest, state.RunId, state.RecalledMemories, cancellationToken);
 
         state.Record(new TaskExecution(
             TaskId: PlanningTaskId,
@@ -287,7 +363,12 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
                         // the agent; this is here so it knows what the run is for.
                         ["original_request"] = state.UserRequest,
                         ["goal"] = state.Goal,
-                    }),
+                    },
+                    // The same recall for every task in the run, fetched once. Recalling
+                    // per task would multiply the queries and give each step a different
+                    // view of what the organization knows, which makes a run's output
+                    // harder to account for afterwards.
+                    RecalledMemories: state.RecalledMemories),
                 cancellationToken);
 
             state.AddTokens(result.InputTokens, result.OutputTokens);
@@ -446,6 +527,8 @@ public sealed class AgentOrchestrator : IAgentOrchestrator
         public bool? ReviewApproved { get; set; }
 
         public bool BudgetExhausted { get; set; }
+
+        public IReadOnlyList<StoredMemory>? RecalledMemories { get; set; }
 
         public ConcurrentDictionary<string, TaskExecution> Executions { get; } = new();
 

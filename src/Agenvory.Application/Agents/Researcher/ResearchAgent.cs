@@ -23,7 +23,7 @@ public sealed class ResearchAgent : ClaudeAgent
         Name: AgentNames.Researcher,
         Role: "Researcher",
         Description: "Gathers facts and sources on a topic and reports what is uncertain.",
-        AllowedTools: [ToolNames.WebSearch, ToolNames.WebFetch],
+        AllowedTools: [ToolNames.WebSearch, ToolNames.WebFetch, ToolNames.MemorySearch],
         MaxTokens: 16_000,
         TimeoutSeconds: 420,
         SystemPrompt: """
@@ -46,6 +46,12 @@ public sealed class ResearchAgent : ClaudeAgent
             that a reader should verify before relying on it. Do not produce URLs,
             citations, figures or quotations you did not retrieve — a fabricated source
             is worse than no source.
+
+            About this organization's memory: when you have a memory search tool, check it
+            before researching something this organization may already have established —
+            it saves repeating work and keeps your answer consistent with earlier runs. A
+            memory recorded by an agent was never confirmed by a person, so verify it
+            rather than citing it, and say where it came from.
 
             Structure your output with short headed sections and keep it dense. The next
             agent reads this, not a human, so skip the preamble and the sign-off.

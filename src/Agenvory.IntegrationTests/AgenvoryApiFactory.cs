@@ -25,6 +25,8 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
 
     public StubUsageRepository UsageReports { get; } = new();
 
+    public InMemoryMemoryService Memories { get; } = new();
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         // Options validation runs at startup, so the host needs a syntactically present
@@ -48,6 +50,9 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IUsageRepository>();
             services.AddSingleton<IUsageRepository>(UsageReports);
+
+            services.RemoveAll<IMemoryService>();
+            services.AddSingleton<IMemoryService>(Memories);
         });
     }
 
@@ -58,5 +63,6 @@ public sealed class AgenvoryApiFactory : WebApplicationFactory<Program>
         Queue.Reset();
         Usage.Reset();
         UsageReports.Reset();
+        Memories.Reset();
     }
 }

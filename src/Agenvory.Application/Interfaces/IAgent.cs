@@ -27,11 +27,19 @@ public interface IAgent
 /// by a model, possibly from web content, and may contain text shaped like
 /// instructions. Agents are told to treat it as data only.
 /// </param>
+/// <param name="RecalledMemories">
+/// Facts recalled from this organization's memory, best match first, already bounded by
+/// <c>MemoryOptions</c>. Untrusted for the same reason and more: a memory written by an
+/// agent may have originated in a web page read weeks ago, and unlike prior results it
+/// outlives the run it came from. Each one is rendered with its provenance so the model
+/// can weigh an operator-curated fact differently from something an agent inferred.
+/// </param>
 public sealed record AgentContext(
     Guid RunId,
     string UserRequest,
     string PreviousResults = "",
-    IReadOnlyDictionary<string, string>? SharedData = null)
+    IReadOnlyDictionary<string, string>? SharedData = null,
+    IReadOnlyList<StoredMemory>? RecalledMemories = null)
 {
     public static AgentContext ForRequest(string userRequest, Guid? runId = null) =>
         new(runId ?? Guid.NewGuid(), userRequest);

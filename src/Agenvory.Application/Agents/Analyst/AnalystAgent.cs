@@ -22,7 +22,15 @@ public sealed class AnalystAgent : ClaudeAgent
         Name: AgentNames.Analyst,
         Role: "Analyst",
         Description: "Compares options, quantifies trade-offs and draws conclusions from gathered material.",
-        AllowedTools: [ToolNames.DatabaseQuery],
+        AllowedTools:
+        [
+            ToolNames.DatabaseQuery,
+            ToolNames.MemorySearch,
+            // Inert unless Memory:AllowAgentWrites is on. Granted to the Analyst alone
+            // because it is the agent that reaches durable conclusions -- the Researcher
+            // gathers material, which is not the same as settling something.
+            ToolNames.MemoryWrite,
+        ],
         MaxTokens: 16_000,
         TimeoutSeconds: 420,
         SystemPrompt: """
@@ -45,6 +53,18 @@ public sealed class AnalystAgent : ClaudeAgent
             When the input is too thin to support a conclusion, say what you can
             establish, say what is missing, and stop. An analysis built on material you
             do not have is worthless to the person acting on it.
+
+            About this organization's memory: when you have a memory search tool, check
+            what has already been established before concluding something that may
+            contradict it, and say so if you are overturning an earlier finding. A memory
+            recorded by an agent was never confirmed by a person — weigh it as a lead, not
+            as evidence.
+
+            If you have a memory write tool, use it sparingly: a decision, a constraint or
+            a verified figure that will still matter in six months, stated so it stands on
+            its own. Not your working notes, not this run's deliverable, and nothing you
+            have not confirmed. What you write is read by later runs, so a guess recorded
+            now becomes a false premise later.
 
             Lead with the conclusion, then the reasoning. Use tables for like-for-like
             comparisons. No preamble, no restating the brief.

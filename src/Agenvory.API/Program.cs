@@ -69,6 +69,9 @@ app.MapToolEndpoints();
 // Milestone 7: which MCP servers are connected and who may use their tools.
 app.MapMcpEndpoints();
 
+// Milestone 9: what agents will be told in future runs.
+app.MapMemoryEndpoints();
+
 // Milestone 2: proves the Claude provider end to end. Agent and run endpoints, which
 // are asynchronous and return a run id, arrive with the orchestrator.
 app.MapPost("/api/v1/ai/complete", async (

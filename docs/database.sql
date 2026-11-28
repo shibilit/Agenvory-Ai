@@ -115,8 +115,28 @@ CREATE TABLE memories (
     content TEXT NOT NULL,
     category VARCHAR(100),
     metadata JSONB,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    -- Provenance. A memory is injected into future prompts, so an operator-curated
+    -- fact and something a model inferred while reading a web page must be tellable
+    -- apart afterwards: 'Operator', 'Agent' or 'System'.
+    source VARCHAR(50) NOT NULL,
+    created_by_run_id UUID,
+    -- Applied when reading rather than by deleting the row, so an expired memory stays
+    -- auditable: you can still see what an agent was told last month.
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Stored and generated, so PostgreSQL recomputes it on every write and it cannot
+    -- drift out of step with the row. Content outweighs category: a memory filed under
+    -- "pricing" is a weaker match for "pricing" than one that discusses it.
+    search_vector TSVECTOR GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(content, '')), 'A') ||
+        setweight(to_tsvector('english', coalesce(category, '')), 'B')
+    ) STORED
 );
+
+CREATE INDEX ix_memories_organization_id_category ON memories (organization_id, category);
+CREATE INDEX ix_memories_organization_id_expires_at ON memories (organization_id, expires_at);
+CREATE INDEX ix_memories_created_by_run_id ON memories (created_by_run_id);
+CREATE INDEX ix_memories_search_vector ON memories USING GIN (search_vector);
 
 CREATE TABLE usage_records (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -35,6 +35,10 @@ validation on input, a consistent error shape and correct HTTP status codes.
 | GET | `/api/v1/memories/{id}` | One memory, including an expired one |
 | POST | `/api/v1/memories` | Record a memory, attributed to the operator |
 | DELETE | `/api/v1/memories/{id}` | Delete a memory outright |
+| GET | `/api/v1/approvals` | Actions refused pending a human decision |
+| GET | `/api/v1/approvals/{id}` | One request, with the input that was asked for |
+| POST | `/api/v1/approvals/{id}/approve` | Record approval — does **not** execute it |
+| POST | `/api/v1/approvals/{id}/reject` | Record rejection, with a reason |
 | WS | `/hubs/runs` | SignalR hub carrying live run progress |
 
 OpenAPI document in development: `/openapi/v1.json`.
@@ -561,3 +565,35 @@ endpoint cannot be used to find out which addresses have accounts.
 SignalR appends `?access_token=` — accepted **only** on the hub path, since query strings
 end up in access logs. `Watch(runId)` additionally checks the run belongs to the caller's
 organization: being signed in is not permission to watch any guid you can name.
+
+### Approvals
+
+A tool that can affect the outside world — sending email, calling an external API — is
+refused when an agent asks for it, and the request is written to this queue.
+
+```json
+{
+  "id": "6f1c...",
+  "runId": "a1c1...",
+  "actionDescription": "The automation agent requested 'send_email'. Sends an email on the organization's behalf.",
+  "actionPayload": "{\"to\":\"supplier@example.com\",\"subject\":\"Renewal\"}",
+  "status": "Pending",
+  "decidedBy": null,
+  "decidedAt": null,
+  "decisionNote": null,
+  "createdAt": "2026-11-29T09:14:02.118Z"
+}
+```
+
+**Approving records a decision; it does not execute the action.** The tool call was
+already refused when it happened, and nothing goes back to run it. Acting on a decision
+needs a run that can pause at the call and resume after the answer, which means
+persisting the orchestrator's state — that does not exist yet. Every decision response
+carries a `note` saying so.
+
+`decidedBy` comes from the caller's token, not the request body. A pending request can
+be answered once: a second attempt gets **404**, the same answer an unknown id gives,
+because by then there is no pending request with that id.
+
+`?status=Pending` filters the queue; omitting it returns every status, which is the
+audit view rather than the inbox.

@@ -242,8 +242,8 @@ token. The claim also skips rows already flagged.
 A worker shutting down returns its run to the queue rather than failing it — nothing is
 wrong with the work, and the lease would return it anyway.
 
-`AwaitingApproval` exists in `RunStatus` but nothing sets it yet; the approval workflow
-is still unbuilt.
+`AwaitingApproval` exists in `RunStatus` and still nothing sets it — see the approvals
+queue below for what exists and what does not.
 
 ## Memory
 
@@ -654,6 +654,43 @@ it, and only the model calls fail. Beyond local use these belong in a secret man
 `.dockerignore` keeps `.env`, `.git`, `bin/`, `obj/`, `node_modules/` and the agents'
 workspace out of the build context. Everything in the context is visible to every build
 stage, so this is a confidentiality boundary, not just a speed one.
+
+## The approvals queue
+
+`Application/Interfaces/IApprovalService.cs`, `Infrastructure/Approvals/`,
+`API/Extensions/ApprovalEndpoints.cs`. Four endpoints under `/api/v1/approvals`: list,
+read, approve, reject.
+
+**It records decisions. It does not act on them.** A tool needing approval is refused at
+the moment it is called, the request is written to the queue, and an approval granted
+afterwards does not go back and run it. Every decision response says so in `note`.
+
+That is a deliberate half, chosen over the alternatives. Executing on approval means a
+run that can pause at the tool call and resume after the answer, which means persisting
+enough orchestrator state to continue from — architecture, not a missing endpoint.
+Until that exists the queue gives the audit half: what was blocked, for which run, with
+what input, who decided and why. The risk of a half-feature is that it *looks* like it
+authorizes something; the mitigation is that every message says it does not.
+
+What the implementation gets right regardless:
+
+- **The payload is the model's actual input**, not a summary. Somebody deciding whether
+  a call should have been allowed cannot do it from a tool name.
+- **The description names the agent.** The same request from the automation agent and
+  from something else are different decisions.
+- **`DecideAsync` filters on `Pending` in the predicate**, not afterwards. Two operators
+  answering at once would otherwise both load the row and the second would silently
+  overwrite the first; the loser now gets nothing back and the endpoint answers 404 —
+  correct, because by then there is no pending request with that id.
+- **`DecidedBy` comes from the token**, never the body. Who decided is the whole value
+  of the record.
+- **A failed queue write never turns into a different outcome.** The refusal is the
+  safety property and happens either way; losing the row is logged, like the tool audit
+  recorder beside it.
+- **Calls with no run id queue nothing.** The playground and the completion endpoint run
+  tools outside any run, and a queue full of those would bury the ones that matter.
+- Deleting a run cascades its approvals: a request against a run that no longer exists
+  is not a decision anyone can make.
 
 ## Persistence
 

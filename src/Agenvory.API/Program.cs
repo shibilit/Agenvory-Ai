@@ -227,6 +227,10 @@ app.MapMcpEndpoints();
 // Milestone 9: what agents will be told in future runs.
 app.MapMemoryEndpoints();
 
+// The approvals queue: what was refused pending a human decision. Recording only —
+// answering does not execute the action. See ApprovalEndpoints.
+app.MapApprovalEndpoints();
+
 // Milestone 10: live run progress for the dashboard. The Worker publishes over
 // PostgreSQL NOTIFY; RunProgressBroadcaster forwards it here.
 app.MapHub<RunHub>(RunHub.Route).RequireAuthorization();

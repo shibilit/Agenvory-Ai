@@ -513,6 +513,9 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                     b.HasKey("Id")
                         .HasName("pk_messages");
 
+                    b.HasIndex("OrganizationId")
+                        .HasDatabaseName("ix_messages_organization_id");
+
                     b.HasIndex("ConversationId", "CreatedAt")
                         .HasDatabaseName("ix_messages_conversation_id_created_at");
 
@@ -576,6 +579,66 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .HasDatabaseName("ix_organization_members_user_id");
 
                     b.ToTable("organization_members", (string)null);
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.RefreshToken", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<Guid>("OrganizationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("organization_id");
+
+                    b.Property<DateTimeOffset?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("revoked_at");
+
+                    b.Property<string>("RevokedReason")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("revoked_reason");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("session_id");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("token_hash");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_refresh_tokens");
+
+                    b.HasIndex("OrganizationId")
+                        .HasDatabaseName("ix_refresh_tokens_organization_id");
+
+                    b.HasIndex("SessionId")
+                        .HasDatabaseName("ix_refresh_tokens_session_id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique()
+                        .HasDatabaseName("ix_refresh_tokens_token_hash");
+
+                    b.HasIndex("UserId")
+                        .HasDatabaseName("ix_refresh_tokens_user_id");
+
+                    b.ToTable("refresh_tokens", (string)null);
                 });
 
             modelBuilder.Entity("Agenvory.Domain.Entities.Tool", b =>
@@ -820,6 +883,15 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                     b.ToTable("users", (string)null);
                 });
 
+            modelBuilder.Entity("Agenvory.Domain.Entities.Agent", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .HasConstraintName("fk_agents_organizations_organization_id");
+                });
+
             modelBuilder.Entity("Agenvory.Domain.Entities.AgentExecution", b =>
                 {
                     b.HasOne("Agenvory.Domain.Entities.Agent", "Agent")
@@ -835,9 +907,26 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasConstraintName("fk_agent_executions_agent_runs_agent_run_id");
 
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_agent_executions_organizations_organization_id");
+
                     b.Navigation("Agent");
 
                     b.Navigation("AgentRun");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.AgentRun", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_agent_runs_organizations_organization_id");
                 });
 
             modelBuilder.Entity("Agenvory.Domain.Entities.AgentTool", b =>
@@ -870,7 +959,34 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasConstraintName("fk_approvals_agent_runs_agent_run_id");
 
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_approvals_organizations_organization_id");
+
                     b.Navigation("AgentRun");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.Conversation", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_conversations_organizations_organization_id");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.Memory", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_memories_organizations_organization_id");
                 });
 
             modelBuilder.Entity("Agenvory.Domain.Entities.Message", b =>
@@ -881,6 +997,13 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_messages_conversations_conversation_id");
+
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_messages_organizations_organization_id");
 
                     b.Navigation("Conversation");
                 });
@@ -904,6 +1027,45 @@ namespace Agenvory.Infrastructure.Persistence.Migrations
                     b.Navigation("Organization");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.RefreshToken", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_refresh_tokens_organizations_organization_id");
+
+                    b.HasOne("Agenvory.Domain.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_refresh_tokens_users_user_id");
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.ToolExecution", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_tool_executions_organizations_organization_id");
+                });
+
+            modelBuilder.Entity("Agenvory.Domain.Entities.UsageRecord", b =>
+                {
+                    b.HasOne("Agenvory.Domain.Entities.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_usage_records_organizations_organization_id");
                 });
 
             modelBuilder.Entity("Agenvory.Domain.Entities.Agent", b =>

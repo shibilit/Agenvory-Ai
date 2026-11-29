@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Agenvory.Application.Interfaces;
+using Agenvory.Application.Exceptions;
 using Agenvory.Application.Tools;
 using Agenvory.Infrastructure.AI.Claude;
 using Anthropic;
@@ -166,6 +167,37 @@ public class ClaudeToolLoopTests
             RunId: Guid.NewGuid(),
             AgentName: "developer",
             AllowedTools: allowedTools.Length == 0 ? ["file_read"] : allowedTools);
+
+    [Fact]
+    public async Task GenerateAsync_WithoutAnApiKey_SaysSoBeforeCallingAnything()
+    {
+        // A handler that would fail the test if it were ever reached: the point is that
+        // a blank key is caught here rather than sent to Anthropic to come back as a
+        // 401 whose message names no setting.
+        var handler = new StubHandler(TextResponse());
+
+        var client = new AnthropicClient { ApiKey = "", HttpClient = new HttpClient(handler) };
+        var registry = new ToolRegistry([_tool]);
+        var toolOptions = Options.Create(new ToolOptions());
+
+        var provider = new ClaudeProvider(
+            client,
+            _usage,
+            registry,
+            new ToolExecutor(
+                registry, new NoOpRecorder(), toolOptions, NullLogger<ToolExecutor>.Instance),
+            Options.Create(new ClaudeOptions { ApiKey = "" }),
+            toolOptions,
+            NullLogger<ClaudeProvider>.Instance);
+
+        var error = await Assert.ThrowsAsync<AIProviderException>(
+            () => provider.GenerateAsync(Request(), default));
+
+        Assert.Contains("Claude__ApiKey", error.Message);
+        // Not retryable: no amount of trying again supplies a key.
+        Assert.False(error.IsRetryable);
+        Assert.Empty(handler.Requests);
+    }
 
     [Fact]
     public async Task GenerateAsync_RunsTheToolAndReturnsTheFollowUpAnswer()

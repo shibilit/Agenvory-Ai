@@ -63,7 +63,9 @@ docs/                          architecture, database, API
 
 ## Trying the Claude integration
 
-Put your Anthropic API key in `.env` as `Claude__ApiKey`, then:
+Put a signing key in `.env` as `Auth__SigningKey` — the API will not start without one,
+by design, since it cannot issue a token otherwise. Add your Anthropic key as
+`Claude__ApiKey` when you want agents to actually run. Then:
 
 ```powershell
 dotnet run --project src/Agenvory.API
@@ -74,8 +76,14 @@ curl -X POST http://localhost:5080/api/v1/ai/complete -H "Content-Type: applicat
 ```
 
 The reply carries the content, the model that served it, token counts, an estimated
-cost, and flags for a refusal or a truncated answer. The API refuses to start without
-a key, so a misconfiguration is a boot error rather than a surprise 500 later.
+cost, and flags for a refusal or a truncated answer.
+
+**The key is optional to start.** Without one the API still boots and everything that
+does not call the model works — signing in, the dashboard, memory, the tool catalogue,
+run history. A call that does need the model fails with a message naming the missing
+setting, and both the API and the Worker say so once at startup. Requiring it to boot
+used to be the behaviour, and it meant nobody could even sign up without an Anthropic
+account.
 
 ## The agents
 
@@ -239,6 +247,32 @@ every future run, so curating memory through the API keeps a person in that path
 Every query is scoped to the caller's organization — including the ranked search, which
 is hand-written SQL and therefore carries its own tenant filter.
 
+## Accounts and organizations
+
+Everything except `/health`, `/api/v1/ping` and signing in needs a bearer token. That is
+enforced by a fallback policy rather than per endpoint, so an endpoint added later is
+protected whether or not anyone remembered.
+
+```powershell
+curl -X POST http://localhost:5080/api/v1/auth/register -H "Content-Type: application/json" -d '{\"email\":\"you@example.com\",\"password\":\"a sufficiently long password\",\"organizationName\":\"Acme Ltd\"}'
+```
+
+That creates the account, its organization, and an Owner membership joining them — then
+returns an access token. Send it as `Authorization: Bearer <token>`.
+
+Access tokens last 15 minutes and cannot be revoked; that is why they are short. The
+long-lived credential is a refresh token, which rotates on every use, is stored only as
+a hash, and *can* be revoked. Presenting one twice is treated as theft: the whole
+session chain is revoked, the honest client included, because there is no way to tell
+which holder is which.
+
+Organization isolation is enforced by query filters in the data layer, keyed on the
+organization in your token — not on anything a caller can pass. Another tenant's run or
+memory returns 404, indistinguishable from one that does not exist.
+
+Passwords are stored as PBKDF2-HMAC-SHA512 through ASP.NET Core Identity's hasher, never
+in plaintext and never through anything hand-rolled here.
+
 ## The dashboard
 
 An operator console for everything above: runs, agents, tools, MCP servers, memory and
@@ -272,21 +306,60 @@ lists effective tool permissions rather than declared ones, and a cost the API c
 calculate reads "not priced" instead of $0.00. The console is meant to tell you what is
 actually true.
 
-**It has no login.** Until Milestone 11 the API serves one configured organization and
-authenticates nobody, so anyone who can reach it can do anything it offers. Every page
-says so in the header. Run it on localhost.
+Sign in first — the console is gated, and so is the API behind it. Create an account
+from the login screen; it creates your organization too, and makes you its owner.
+
+## Running it in containers
+
+```powershell
+docker compose up -d --build
+```
+
+Five services: PostgreSQL, a one-shot migrator, the API on `5080`, the Worker, and the
+console on `3000`.
+
+The migrator applies pending migrations and exits; the API and Worker wait for it to
+finish successfully before they start. Migrations are a deployment step rather than
+something a process does on its way up — a schema change must happen exactly once, and
+making it a startup side effect means it races every replica and repeats on every
+restart.
+
+```powershell
+docker compose logs -f api worker
+```
+
+Workers scale horizontally, because claiming a run uses `FOR UPDATE SKIP LOCKED` and
+replicas take different runs rather than racing for the same one:
+
+```powershell
+docker compose up -d --scale worker=3
+```
+
+`/health` is liveness and checks nothing external. `/health/ready` is readiness and
+checks PostgreSQL. They are separate on purpose: a liveness probe that checks the
+database turns a database outage into a restart storm across every replica.
+
+Compose reads `.env` and refuses to start if `POSTGRES_PASSWORD` or `Auth__SigningKey`
+is missing, naming the one that is — better than three containers crash-looping.
+`Claude__ApiKey` is not required to bring the stack up; without it the console and the
+API work and runs fail at the planning step. Past local use, these belong in a secret
+manager.
+
+One constraint worth knowing: the console's API address is baked in at **build** time,
+because Next inlines `NEXT_PUBLIC_*` into the client bundle. A different environment
+needs a different build. Set `API_PUBLIC_URL` before building.
 
 ## Status
 
-Milestones 1-10 of 12 complete: the Clean Architecture skeleton, a Claude provider with
+All twelve milestones complete: the Clean Architecture skeleton, a Claude provider with
 validated configuration and cost tracking, seven agents runnable individually, an
 orchestrator that plans, validates, executes in parallel, retries and runs the reviewer
 loop under explicit limits, PostgreSQL persistence with tenant isolation enforced in the
 data layer, and the Claude tool-use loop with per-agent permissions, schema validation
 an audit trail, MCP integrations that bring external tool servers through that same
 gate, background execution on a durable PostgreSQL queue with lease-based recovery, and
-long-term memory that agents recall across runs, and a Next.js console with live run
-progress. Milestone 11 is authentication — until it lands, the API has no login and
-serves one configured organization.
+long-term memory that agents recall across runs, a Next.js console with live run
+progress, authentication with per-organization isolation enforced in the data layer, and
+container images with a compose stack that brings the whole thing up.
 
 Secrets live in `.env` and environment variables only. Never commit an API key.

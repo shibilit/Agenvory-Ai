@@ -16,6 +16,8 @@ public sealed class ConversationConfiguration : IEntityTypeConfiguration<Convers
         builder.Property(c => c.CreatedAt).IsRequired();
 
         builder.HasIndex(c => new { c.OrganizationId, c.CreatedAt });
+
+        builder.BelongsToOrganization(c => c.OrganizationId);
     }
 }
 
@@ -42,5 +44,7 @@ public sealed class MessageConfiguration : IEntityTypeConfiguration<Message>
             .OnDelete(DeleteBehavior.Cascade);
 
         builder.HasIndex(m => new { m.ConversationId, m.CreatedAt });
+
+        builder.BelongsToOrganization(m => m.OrganizationId);
     }
 }

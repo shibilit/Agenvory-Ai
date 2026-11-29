@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Agenvory.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -71,4 +72,90 @@ public sealed class OrganizationMemberConfiguration : IEntityTypeConfiguration<O
 
         builder.HasIndex(m => m.UserId);
     }
+}
+
+public sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<RefreshToken>
+{
+    public void Configure(EntityTypeBuilder<RefreshToken> builder)
+    {
+        builder.ToTable("refresh_tokens");
+
+        builder.HasKey(t => t.Id);
+
+        builder.Property(t => t.TokenHash).HasMaxLength(128).IsRequired();
+        builder.Property(t => t.RevokedReason).HasMaxLength(200);
+        builder.Property(t => t.ExpiresAt).IsRequired();
+        builder.Property(t => t.CreatedAt).IsRequired();
+
+        builder.HasOne(t => t.User)
+            .WithMany()
+            .HasForeignKey(t => t.UserId)
+            // Deleting a user ends their sessions. Leaving the rows would mean a
+            // refresh token outliving the account it authenticates.
+            .OnDelete(DeleteBehavior.Cascade);
+
+        // The lookup every refresh performs, and the only way a token is ever found.
+        // Unique, because two rows sharing a hash would mean two live credentials that
+        // revoking one does not stop.
+        builder.HasIndex(t => t.TokenHash).IsUnique();
+
+        // Revoking a whole rotation chain on reuse detection.
+        builder.HasIndex(t => t.SessionId);
+
+        builder.HasIndex(t => t.UserId);
+
+        builder.BelongsToOrganization(t => t.OrganizationId);
+    }
+}
+
+/// <summary>
+/// Ties every tenant-owned table to the organization that owns it.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <c>organization_id</c> is denormalized onto these tables rather than reached through
+/// a parent, so the query filter and the indexes work without a join. What it was
+/// missing until now is referential integrity: the column was a bare guid, so a row
+/// could name an organization that does not exist and deleting one left its data
+/// behind. That was harmless while a single organization was seeded and never removed;
+/// Milestone 11 made organizations real and creatable, and an orphaned memory outliving
+/// its tenant turned up the first time a test account was deleted.
+/// </para>
+/// <para>
+/// Cascade, because this data belongs to the organization and has no meaning without
+/// it — including <c>usage_records</c>. A billing ledger for a tenant that no longer
+/// exists is not a record anyone can act on, so retention is an export-before-delete
+/// problem rather than a reason to keep unreachable rows.
+/// </para>
+/// <para>
+/// No navigation property on either side. These entities have no reason to walk to
+/// their organization — the tenant comes from <c>ITenantContext</c>, never from a
+/// loaded graph — and adding one would invite a query that looks tenant-scoped because
+/// it joins, rather than because the filter applies.
+/// </para>
+/// </remarks>
+internal static class TenantOwnership
+{
+    public static void BelongsToOrganization<T>(
+        this EntityTypeBuilder<T> builder,
+        Expression<Func<T, object?>> organizationId)
+        where T : class =>
+        builder.HasOne<Organization>()
+            .WithMany()
+            .HasForeignKey(organizationId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+    /// <summary>
+    /// For <c>agents</c>, where null means a platform-wide agent visible to every
+    /// tenant. Cascade still applies: deleting an organization removes the agents it
+    /// configured and leaves the platform ones alone.
+    /// </summary>
+    public static void MayBelongToOrganization<T>(
+        this EntityTypeBuilder<T> builder,
+        Expression<Func<T, object?>> organizationId)
+        where T : class =>
+        builder.HasOne<Organization>()
+            .WithMany()
+            .HasForeignKey(organizationId)
+            .OnDelete(DeleteBehavior.Cascade);
 }

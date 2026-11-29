@@ -7,7 +7,7 @@ import {
   LogLevel,
   type HubConnection,
 } from "@microsoft/signalr";
-import { API_BASE_URL } from "./api";
+import { API_BASE_URL, getAccessToken } from "./api";
 import type { RunProgress } from "./types";
 
 export type ConnectionState = "connecting" | "live" | "reconnecting" | "offline";
@@ -68,7 +68,14 @@ export function useRunProgress(
     }
 
     const connection: HubConnection = new HubConnectionBuilder()
-      .withUrl(`${API_BASE_URL}/hubs/runs`)
+      .withUrl(`${API_BASE_URL}/hubs/runs`, {
+        // A browser WebSocket cannot set an Authorization header, so SignalR appends
+        // this as ?access_token=. Read through the getter on every (re)connection
+        // rather than captured once: the token is renewed on a timer, and a captured
+        // one would be stale by the first reconnect. The API accepts a query token
+        // only on the hub path.
+        accessTokenFactory: () => getAccessToken() ?? "",
+      })
       // Default backoff, then give up and say so. An indicator reading "reconnecting"
       // forever is how a dashboard ends up silently stale; better to show "offline" and
       // let the page's own refresh carry it.

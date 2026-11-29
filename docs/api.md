@@ -3,11 +3,19 @@
 Versioned under `/api/v1`. JSON request and response bodies, DTOs at the boundary,
 validation on input, a consistent error shape and correct HTTP status codes.
 
-## Live today (Milestones 1-10)
+## Live today (Milestones 1-11)
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
-| GET | `/health` | Liveness probe |
+| POST | `/api/v1/auth/register` | Create an account and its first organization |
+| POST | `/api/v1/auth/login` | Sign in; returns an access token |
+| POST | `/api/v1/auth/refresh` | Rotate the refresh token, or switch organization |
+| POST | `/api/v1/auth/logout` | End this session |
+| POST | `/api/v1/auth/logout-everywhere` | Revoke every session this user holds |
+| GET | `/api/v1/auth/me` | The signed-in user and their organization |
+| GET | `/api/v1/auth/organizations` | Every organization the user belongs to |
+| GET | `/health` | Liveness: is the process wedged? Checks nothing external |
+| GET | `/health/ready` | Readiness: can it serve? Checks PostgreSQL |
 | GET | `/api/v1/ping` | Foundation smoke test |
 | POST | `/api/v1/ai/complete` | One synchronous Claude call |
 | GET | `/api/v1/agents` | List the built-in agents |
@@ -31,9 +39,15 @@ validation on input, a consistent error shape and correct HTTP status codes.
 
 OpenAPI document in development: `/openapi/v1.json`.
 
-Every read is scoped to the caller's organization by a query filter in the data layer.
+**Everything requires a bearer token** except `/health`, `/api/v1/ping` and the
+anonymous half of `/api/v1/auth`. That is enforced by a fallback authorization policy
+rather than per endpoint, so an endpoint added later is protected without anyone
+remembering to.
+
+Every read is scoped to the caller's organization by a query filter in the data layer,
+and the organization comes from the token — not from a parameter a caller could change.
 A run belonging to another tenant returns **404**, indistinguishable from one that does
-not exist — which is the point.
+not exist, which is the point.
 
 ### POST /api/v1/runs
 
@@ -489,3 +503,61 @@ endpoints, where validation and the audit trail live.
 **There is no authorization on this hub yet.** Until Milestone 11 the API has no
 authenticated principal, so any caller who can reach it can watch any run id. The control
 today is `Dashboard__AllowedOrigins` and the fact that this is a localhost deployment.
+
+### Authentication
+
+`POST /api/v1/auth/login` with `{ "email": "...", "password": "..." }` returns an access
+token and sets an httpOnly refresh cookie:
+
+```json
+{
+  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
+  "expiresAt": "2026-11-28T16:15:04.118Z",
+  "refreshToken": null,
+  "user": {
+    "userId": "0c0a...",
+    "email": "operator@example.com",
+    "organizationId": "aec3...",
+    "organizationName": "Acme Ltd",
+    "role": "Owner"
+  }
+}
+```
+
+`refreshToken` is null because a browser gets it as a cookie it cannot read. A client
+that cannot hold cookies sends `X-Agenvory-Token-In-Body: true` and gets it in the body.
+
+Send the access token as `Authorization: Bearer <token>`. It lasts 15 minutes;
+`POST /api/v1/auth/refresh` exchanges the refresh token for a new pair.
+
+**Refresh tokens rotate, and reuse is treated as theft.** Each refresh revokes the token
+it consumed. Presenting a consumed token means someone has a copy, and because there is
+no way to tell which holder is legitimate, the whole session chain is revoked — the
+honest client is signed out too. Membership is re-checked on every refresh, so removing
+someone from an organization takes effect within one access token's lifetime.
+
+An account in several organizations, signing in without saying which, gets **400** with
+the list rather than an arbitrary choice:
+
+```json
+{
+  "errors": { "organizationId": ["This account belongs to several organizations. Choose one."] },
+  "organizations": [
+    { "organizationId": "aec3...", "organizationName": "Acme Ltd", "role": "Owner" }
+  ]
+}
+```
+
+A failed sign-in is **401**; a registration the server will not accept — short password,
+address already taken, registration disabled — is **400**. Answering 401 to a bad
+password *choice* would send a signup form to a login page.
+
+Signing in with an unknown address returns exactly what a wrong password returns, so the
+endpoint cannot be used to find out which addresses have accounts.
+
+#### The hub
+
+`/hubs/runs` requires the same token. A browser WebSocket cannot set a header, so
+SignalR appends `?access_token=` — accepted **only** on the hub path, since query strings
+end up in access logs. `Watch(runId)` additionally checks the run belongs to the caller's
+organization: being signed in is not permission to watch any guid you can name.

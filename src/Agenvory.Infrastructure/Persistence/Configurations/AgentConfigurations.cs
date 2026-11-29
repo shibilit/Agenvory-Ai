@@ -22,6 +22,8 @@ public sealed class AgentConfiguration : IEntityTypeConfiguration<Agent>
         // Unique per tenant rather than globally: two organizations may both configure
         // an agent called "researcher" without colliding.
         builder.HasIndex(a => new { a.OrganizationId, a.Name }).IsUnique();
+
+        builder.MayBelongToOrganization(a => a.OrganizationId);
     }
 }
 

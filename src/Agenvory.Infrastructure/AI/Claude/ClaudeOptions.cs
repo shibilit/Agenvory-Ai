@@ -11,9 +11,32 @@ public sealed class ClaudeOptions
 {
     public const string SectionName = "Claude";
 
-    [Required(AllowEmptyStrings = false, ErrorMessage =
-        "Claude__ApiKey is not set. Put it in .env, an environment variable, or user secrets.")]
+    /// <summary>
+    /// The Anthropic API key. Optional at startup.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This was <c>[Required]</c> with <c>ValidateOnStart</c> from Milestone 2, when
+    /// calling Claude was the only thing the API did and refusing to boot without a key
+    /// was the honest behaviour. It stopped being honest somewhere around Milestone 11:
+    /// the same process now serves authentication, the dashboard, memory, the tool
+    /// catalogue and the run history, none of which need a key — so a missing one left
+    /// nobody able to even sign up, which is how this was found.
+    /// </para>
+    /// <para>
+    /// A missing key now disables the AI, not the application. The absence is reported
+    /// loudly at startup and by <see cref="IsConfigured"/>, and a call that needs a key
+    /// fails with a message that says exactly which setting is missing. What is not
+    /// acceptable is the quiet version: a blank key reaching Anthropic and coming back
+    /// as a puzzling 401.
+    /// </para>
+    /// </remarks>
     public string ApiKey { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Whether this deployment can actually reach Claude.
+    /// </summary>
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(ApiKey);
 
     /// <summary>
     /// Default model for agents that do not pick one. Claude Opus 5.5 is the current

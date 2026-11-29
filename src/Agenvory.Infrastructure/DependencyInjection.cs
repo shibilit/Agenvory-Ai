@@ -4,6 +4,8 @@ using Agenvory.Application.Tools;
 using Agenvory.Infrastructure.AI;
 using Agenvory.Infrastructure.AI.Claude;
 using Agenvory.Infrastructure.Mcp;
+using Agenvory.Application.Auth;
+using Agenvory.Infrastructure.Identity;
 using Agenvory.Infrastructure.Memories;
 using Agenvory.Infrastructure.Persistence;
 using Agenvory.Infrastructure.Progress;
@@ -51,8 +53,10 @@ public static class DependencyInjection
         services.AddOptions<ClaudeOptions>()
             .Bind(configuration.GetSection(ClaudeOptions.SectionName))
             .ValidateDataAnnotations()
-            // Fail at startup, not on the first user request, so a missing API key is
-            // a boot error instead of a 500 an hour later.
+            // Still validated at startup -- a malformed Model or Effort is a boot error
+            // rather than a surprise 400 later. What is no longer fatal is a missing
+            // ApiKey: everything except the model calls themselves works without one,
+            // and refusing to boot meant nobody could even sign in. See ClaudeOptions.
             .ValidateOnStart();
 
         services.AddSingleton(serviceProvider =>
@@ -78,8 +82,11 @@ public static class DependencyInjection
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        services.Configure<TenantOptions>(configuration.GetSection(TenantOptions.SectionName));
-        services.AddScoped<ITenantContext, ConfiguredTenantContext>();
+        // ITenantContext is deliberately NOT registered here. Each composition root
+        // declares its own: the API resolves the organization from the caller's
+        // validated token, the Worker binds it per run from the claimed row. Leaving a
+        // default here would mean a host that forgot to register one silently served a
+        // single hardcoded organization instead of failing to start.
 
         var connectionString = configuration.GetConnectionString(ConnectionStringName);
 
@@ -108,6 +115,17 @@ public static class DependencyInjection
             .ValidateOnStart();
 
         services.AddScoped<IMemoryService, PostgresMemoryService>();
+
+        services.AddOptions<AuthOptions>()
+            .Bind(configuration.GetSection(AuthOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+
+        services.AddSingleton<IPasswordHasher, IdentityPasswordHasher>();
+        services.AddSingleton<IAccessTokenIssuer, JwtAccessTokenIssuer>();
+        services.AddScoped<IUserDirectory, EfUserDirectory>();
+        services.AddScoped<IRefreshTokenStore, EfRefreshTokenStore>();
+        services.AddScoped<AuthenticationService>();
 
         services.AddAgenvoryRunDispatcher(configuration);
 

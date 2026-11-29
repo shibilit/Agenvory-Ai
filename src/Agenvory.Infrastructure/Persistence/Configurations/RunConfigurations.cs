@@ -45,6 +45,8 @@ public sealed class AgentRunConfiguration : IEntityTypeConfiguration<AgentRun>
         // expired.
         builder.HasIndex(r => new { r.Status, r.ClaimedAt })
             .HasDatabaseName("ix_agent_runs_lease");
+
+        builder.BelongsToOrganization(r => r.OrganizationId);
     }
 }
 
@@ -86,6 +88,8 @@ public sealed class AgentExecutionConfiguration : IEntityTypeConfiguration<Agent
         // One row per task per run: a retry or a revision updates the row rather than
         // adding another, so the history shows where each task ended up.
         builder.HasIndex(e => new { e.AgentRunId, e.TaskId }).IsUnique();
+
+        builder.BelongsToOrganization(e => e.OrganizationId);
     }
 }
 
@@ -120,5 +124,7 @@ public sealed class ToolExecutionConfiguration : IEntityTypeConfiguration<ToolEx
         builder.HasIndex(t => t.AgentRunId);
         builder.HasIndex(t => new { t.OrganizationId, t.CreatedAt });
         builder.HasIndex(t => new { t.OrganizationId, t.ToolName });
+
+        builder.BelongsToOrganization(t => t.OrganizationId);
     }
 }

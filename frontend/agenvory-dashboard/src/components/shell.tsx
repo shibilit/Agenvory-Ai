@@ -7,9 +7,14 @@ import {
   Brain,
   Cpu,
   Gauge,
+  Loader2,
+  LogOut,
   Plug,
   Wrench,
 } from "lucide-react";
+import { SignIn } from "@/components/sign-in";
+import { Button } from "@/components/ui/button";
+import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 
 const links = [
@@ -21,8 +26,31 @@ const links = [
   { href: "/usage", label: "Usage", icon: Gauge },
 ] as const;
 
+/**
+ * The console frame, and the gate in front of it.
+ *
+ * The gate lives here rather than in a route guard because every page needs it and
+ * there is nothing in this app to show a signed-out visitor. A per-page check would be
+ * a list to keep in step with the routes, and the first page left off it would serve
+ * data without a session.
+ */
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const { user, loading, signOut } = useAuth();
+
+  if (loading) {
+    // The refresh on mount has not settled. Showing the login form here would flash it
+    // at someone who is already signed in, on every reload.
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <Loader2 className="size-5 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <SignIn />;
+  }
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -57,16 +85,30 @@ export function Shell({ children }: { children: React.ReactNode }) {
             })}
           </nav>
 
-          <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-            {/*
-              Said plainly rather than hidden. Until Milestone 11 this API has no
-              authentication and serves one configured organization, so anyone who can
-              reach it can do anything it offers. A dashboard that looked like a
-              product here would be misleading about that.
-            */}
-            <span className="rounded border border-border px-2 py-0.5">
-              no auth · single tenant
-            </span>
+          <div className="ml-auto flex items-center gap-3 text-xs">
+            {user ? (
+              <>
+                {/*
+                  The organization, not just the person. A user can belong to several,
+                  and every page below shows one organization's data -- which one has
+                  to be visible or the whole console is ambiguous.
+                */}
+                <span className="text-muted-foreground">
+                  <span className="text-foreground">{user.organizationName}</span>
+                  <span className="mx-1.5">·</span>
+                  {user.email}
+                </span>
+
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void signOut()}
+                  title="Sign out"
+                >
+                  <LogOut className="size-4" />
+                </Button>
+              </>
+            ) : null}
           </div>
         </div>
       </header>

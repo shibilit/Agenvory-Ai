@@ -161,3 +161,26 @@ CREATE TABLE approvals (
 -- Not yet defined: workflows, workflow_steps. They arrive with the workflow
 -- module so their shape follows the orchestrator's real task-plan model rather
 -- than a guess made up front.
+
+-- Sessions. An access token cannot be revoked, so this is the row that can be:
+-- deleting it ends a session and nothing else does. Only a hash is stored, and it is a
+-- plain SHA-256 rather than a password algorithm because the token is 256 random bits,
+-- so there is no dictionary to slow an attacker down through.
+CREATE TABLE refresh_tokens (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    -- Groups one login's rotation chain, so reuse detection can revoke all of it.
+    session_id UUID NOT NULL,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    organization_id UUID NOT NULL,
+    token_hash VARCHAR(128) NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    revoked_at TIMESTAMPTZ,
+    revoked_reason VARCHAR(200)
+);
+
+-- Unique: two rows sharing a hash would be two live credentials that revoking one
+-- does not stop.
+CREATE UNIQUE INDEX ix_refresh_tokens_token_hash ON refresh_tokens (token_hash);
+CREATE INDEX ix_refresh_tokens_session_id ON refresh_tokens (session_id);
+CREATE INDEX ix_refresh_tokens_user_id ON refresh_tokens (user_id);

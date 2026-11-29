@@ -1,3 +1,5 @@
+using Agenvory.Application.Interfaces;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 
 namespace Agenvory.API.Realtime;
@@ -12,13 +14,11 @@ namespace Agenvory.API.Realtime;
 /// <see cref="GroupFor"/>.
 /// </para>
 /// <para>
-/// <b>There is no authorization on this hub yet, and that is a real gap.</b> Until
-/// Milestone 11 the whole API serves one configured organization and has no
-/// authenticated principal to check, so any caller who can reach the hub can watch any
-/// run id. The mitigation today is deployment — this is a localhost development API with
-/// a restricted CORS origin — not code. When authentication lands, this is the first
-/// place that needs an <c>[Authorize]</c> and a check that the run belongs to the
-/// caller's organization.
+/// Authenticated, and that is not enough on its own: a run id is a guid a caller could
+/// have seen anywhere, so <see cref="Watch"/> also checks the run belongs to the
+/// caller's organization before joining them to its group. Without that second check
+/// any signed-in user of any tenant could subscribe to any run id they could name, and
+/// progress would carry task descriptions straight out of someone else's work.
 /// </para>
 /// <para>
 /// Nothing a client sends here changes a run. Subscribing is the only thing it can do;
@@ -26,6 +26,7 @@ namespace Agenvory.API.Realtime;
 /// audit trail already live.
 /// </para>
 /// </remarks>
+[Authorize]
 public sealed class RunHub : Hub
 {
     /// <summary>The method name clients receive progress on.</summary>
@@ -33,9 +34,14 @@ public sealed class RunHub : Hub
 
     public const string Route = "/hubs/runs";
 
+    private readonly IRunRepository _runs;
     private readonly ILogger<RunHub> _logger;
 
-    public RunHub(ILogger<RunHub> logger) => _logger = logger;
+    public RunHub(IRunRepository runs, ILogger<RunHub> logger)
+    {
+        _runs = runs;
+        _logger = logger;
+    }
 
     /// <summary>
     /// The group carrying one run's progress.
@@ -55,6 +61,18 @@ public sealed class RunHub : Hub
     /// </remarks>
     public async Task Watch(Guid runId)
     {
+        // Read through the tenant-filtered repository, so a run belonging to another
+        // organization comes back null and is indistinguishable from one that does not
+        // exist -- the same answer GET /api/v1/runs/{id} gives, for the same reason.
+        if (await _runs.FindAsync(runId, Context.ConnectionAborted) is null)
+        {
+            _logger.LogWarning(
+                "Connection {ConnectionId} asked to watch run {RunId}, which it cannot see.",
+                Context.ConnectionId, runId);
+
+            throw new HubException("No such run.");
+        }
+
         await Groups.AddToGroupAsync(Context.ConnectionId, GroupFor(runId));
 
         _logger.LogDebug(

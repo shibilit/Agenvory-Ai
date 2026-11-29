@@ -34,6 +34,7 @@ tracking.
 | agent_tools | Per-agent tool permissions |
 | tool_executions | Tool invocation audit records |
 | memories | Persistent contextual memory, with provenance, expiry and a full-text index |
+| refresh_tokens | Sessions: rotating, revocable, stored only as a hash |
 | usage_records | Token counts and estimated cost |
 | approvals | Human approval requests for sensitive actions |
 

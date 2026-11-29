@@ -54,6 +54,20 @@ public sealed class ClaudeProvider : IAIProvider
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        // Checked here rather than at startup, because everything else this process
+        // serves works without a key. Checked at all, because an empty key otherwise
+        // reaches Anthropic and comes back as a 401 whose message says nothing about
+        // which setting is missing.
+        if (!_options.IsConfigured)
+        {
+            throw new AIProviderException(
+                "No Anthropic API key is configured, so this deployment cannot call " +
+                "Claude. Set Claude__ApiKey in .env, an environment variable or a " +
+                "secret manager. Everything that does not need the model — signing in, " +
+                "the dashboard, memory, run history — works without it.",
+                isRetryable: false);
+        }
+
         var model = string.IsNullOrWhiteSpace(request.Model) ? _options.Model : request.Model;
         var maxTokens = request.MaxTokens ?? _options.MaxTokens;
 

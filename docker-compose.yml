@@ -1,3 +1,18 @@
+# The whole stack: database, a one-shot migrator, the API, the Worker and the console.
+#
+#   docker compose up -d --build
+#
+# Secrets come from .env, which is git-ignored. The API refuses to start without
+# Claude__ApiKey and Auth__SigningKey, so a missing one is a boot failure rather than a
+# surprise later. In anything beyond local use these belong in a secret manager, not a
+# file next to the compose.
+
+# No `name:` here, deliberately. Setting one renames the compose project, and the
+# volume is named after the project -- so adding it points the stack at a brand-new
+# empty `postgres_data` and silently abandons whatever was in the old one. Found by
+# doing exactly that. The project name stays whatever the directory gives it; the
+# containers are named explicitly below, which is the part worth controlling.
+
 services:
   postgres:
     image: postgres:17
@@ -5,7 +20,7 @@ services:
     environment:
       POSTGRES_DB: agenvory_db
       POSTGRES_USER: agenvory_user
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     ports:
       - "5432:5432"
     volumes:
@@ -15,6 +30,103 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
+
+  # Runs to completion before anything else starts, then exits. A schema change is the
+  # one step of a deployment that must happen exactly once, so it is a step rather than
+  # a side effect of a process starting -- see DatabaseMigrator.
+  migrator:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: agenvory-api
+    container_name: agenvory-migrator
+    command: ["dotnet", "Agenvory.API.dll", "--migrate"]
+    environment:
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=agenvory_db;Username=agenvory_user;Password=${POSTGRES_PASSWORD}
+      # The signing key is validated at startup even for a migration run. The Claude
+      # key is not required to boot -- see ClaudeOptions -- so it passes through empty
+      # rather than blocking the stack.
+      Claude__ApiKey: ${Claude__ApiKey:-}
+      Auth__SigningKey: ${Auth__SigningKey:?set Auth__SigningKey in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: agenvory-api
+    container_name: agenvory-api
+    environment:
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=agenvory_db;Username=agenvory_user;Password=${POSTGRES_PASSWORD}
+      Claude__ApiKey: ${Claude__ApiKey:-}
+      Auth__SigningKey: ${Auth__SigningKey:?set Auth__SigningKey in .env}
+      # The console's origin, as the browser sees it. Not a wildcard, because
+      # AllowAnyOrigin cannot be combined with the credentials the SignalR handshake
+      # needs.
+      Dashboard__AllowedOrigins__0: ${DASHBOARD_ORIGIN:-http://localhost:3000}
+      ASPNETCORE_ENVIRONMENT: Production
+    ports:
+      - "5080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      # Readiness, not liveness: compose only has one notion of healthy, and what
+      # dependents care about is whether this can serve a request.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    image: agenvory-worker
+    container_name: agenvory-worker
+    environment:
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=agenvory_db;Username=agenvory_user;Password=${POSTGRES_PASSWORD}
+      Claude__ApiKey: ${Claude__ApiKey:-}
+      # The Worker never issues or validates a token -- it binds the organization from
+      # the run row it claimed -- but it shares the options validation, so the key has
+      # to be present.
+      Auth__SigningKey: ${Auth__SigningKey:?set Auth__SigningKey in .env}
+      DOTNET_ENVIRONMENT: Production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    # Safe to scale: claiming uses FOR UPDATE SKIP LOCKED, so replicas take different
+    # runs rather than racing for the same one.
+    #   docker compose up -d --scale worker=3
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/dashboard.Dockerfile
+      args:
+        # Baked into the client bundle at build time. The browser resolves this, not
+        # the container, so it is the host address rather than the compose service
+        # name.
+        NEXT_PUBLIC_API_BASE_URL: ${API_PUBLIC_URL:-http://localhost:5080}
+    image: agenvory-dashboard
+    container_name: agenvory-dashboard
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   postgres_data:

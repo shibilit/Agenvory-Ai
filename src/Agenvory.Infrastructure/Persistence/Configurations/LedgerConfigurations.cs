@@ -29,6 +29,8 @@ public sealed class UsageRecordConfiguration : IEntityTypeConfiguration<UsageRec
         builder.HasIndex(u => new { u.OrganizationId, u.CreatedAt });
         builder.HasIndex(u => u.AgentRunId);
         builder.HasIndex(u => new { u.OrganizationId, u.Model });
+
+        builder.BelongsToOrganization(u => u.OrganizationId);
     }
 }
 
@@ -59,6 +61,8 @@ public sealed class ApprovalConfiguration : IEntityTypeConfiguration<Approval>
         // The approvals queue: what is waiting on a human in this organization.
         builder.HasIndex(a => new { a.OrganizationId, a.Status });
         builder.HasIndex(a => a.AgentRunId);
+
+        builder.BelongsToOrganization(a => a.OrganizationId);
     }
 }
 
@@ -89,5 +93,7 @@ public sealed class MemoryConfiguration : IEntityTypeConfiguration<Memory>
         // NpgsqlTsVector on the entity to map it, and a vendor type has no business in
         // the Domain layer — so the column stays unmapped and the ranked search is a
         // parameterized raw query in PostgresMemoryService.
+
+        builder.BelongsToOrganization(m => m.OrganizationId);
     }
 }

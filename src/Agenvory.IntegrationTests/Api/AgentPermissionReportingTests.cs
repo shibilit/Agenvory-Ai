@@ -30,12 +30,20 @@ public class AgentPermissionReportingTests
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    /// <summary>Grants one extra tool to the developer agent, as MCP configuration would.</summary>
-    public sealed class GrantingFactory : WebApplicationFactory<Program>
+    /// <summary>
+    /// Grants one extra tool to the developer agent, as MCP configuration would.
+    /// </summary>
+    /// <remarks>
+    /// Extends the shared factory rather than <c>WebApplicationFactory</c> directly, so
+    /// it inherits the signing key, the seeded account and the authenticated client. A
+    /// second factory configuring authentication for itself would be one more place to
+    /// forget when the settings change.
+    /// </remarks>
+    public sealed class GrantingFactory : AgenvoryApiFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("Claude:ApiKey", "sk-ant-test-key-not-real");
+            base.ConfigureWebHost(builder);
 
             builder.ConfigureServices(services =>
             {

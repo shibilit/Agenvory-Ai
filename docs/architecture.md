@@ -28,7 +28,7 @@ so the dashboard also polls while a run is unfinished, and the durable record st
 
 | Project | Responsibility |
 | ------- | -------------- |
-| Agenvory.API | REST endpoints, authentication, SignalR hubs |
+| Agenvory.API | REST endpoints, JWT authentication, SignalR hubs |
 | Agenvory.Application | Agent interfaces, orchestration, use cases |
 | Agenvory.Domain | Entities, enums, value objects, domain events |
 | Agenvory.Infrastructure | Claude, PostgreSQL, MCP, external services |
@@ -36,6 +36,28 @@ so the dashboard also polls while a run is unfinished, and the durable record st
 | Agenvory.UnitTests | Domain and application unit tests |
 | Agenvory.IntegrationTests | API and database integration tests |
 | agenvory-dashboard | Next.js operator console (separate origin, talks over CORS) |
+
+## Deployment
+
+Four processes and a database, each in its own container:
+
+| Service | Image base | Serves |
+| ------- | ---------- | ------ |
+| postgres | `postgres:17` | 5432 |
+| migrator | `agenvory-api`, run with `--migrate` | nothing; runs once and exits |
+| api | `aspnet:10.0` | 8080, published on 5080 |
+| worker | `runtime:10.0` | nothing |
+| dashboard | `node:22-alpine` | 3000 |
+
+The migrator is the API image with a different command, so the schema it applies is the
+one the API's EF model expects. It runs to completion before the API and Worker start.
+
+The Worker has no port and no healthcheck: it is healthy when it is claiming runs, and
+a wedged one is already handled by the lease reaper. It scales horizontally because
+claiming uses `FOR UPDATE SKIP LOCKED`.
+
+`/health` is liveness and touches nothing external; `/health/ready` checks PostgreSQL.
+A liveness probe that checks a dependency turns an outage into a restart storm.
 
 ## Dependency rule
 
@@ -48,6 +70,9 @@ not appear in a signature above the Infrastructure layer.
 
 ## Execution flow of one run
 
+0. The caller presents a bearer token. The organization comes out of it, and every
+   query below is filtered to that organization in the data layer — a request without a
+   readable token never reaches step 1.
 1. User sends a natural-language request.
 2. This organization's memory is recalled once, ranked by relevance to the request. The
    same memories go to the Planner and to every task, delimited as untrusted data and
@@ -101,6 +126,8 @@ constant in code:
 | `Memory:MaxRecallResults` | Recall growing a prompt run after run. |
 | `Memory:MaxRecallCharacters` | Long memories doing the same. Drops whole entries. |
 | `Memory:MaxContentCharacters` | One memory large enough to fill a prompt by itself. |
+| `Auth:AccessTokenMinutes` | How long a stolen access token keeps working. |
+| `Auth:RefreshTokenDays` | How long an unused session survives. |
 
 Cancellation is cooperative through `CancellationToken` and propagates from the caller
 down to the model call. A run's own timeout, by contrast, becomes a failed result — the

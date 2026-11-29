@@ -20,6 +20,36 @@ export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "http://localhost:5080";
 
 /**
+ * The current access token, or null when nobody is signed in.
+ *
+ * A module variable, deliberately: not localStorage, not a cookie script can read.
+ * A cross-site scripting bug then gets a credential that expires in minutes rather than
+ * the long-lived refresh token, which the browser keeps httpOnly. The cost is that a
+ * page reload loses it, which is why the app asks /auth/refresh on mount.
+ */
+let accessToken: string | null = null;
+
+export function setAccessToken(token: string | null) {
+  accessToken = token;
+}
+
+export function getAccessToken() {
+  return accessToken;
+}
+
+/**
+ * Called when the API rejects a token the client believed was good.
+ *
+ * Set by the auth provider. Without it a stale session would leave every page showing
+ * the same 401 error instead of a login form.
+ */
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler;
+}
+
+/**
  * A failed request, carrying what the API actually said.
  *
  * The API returns ProblemDetails, so there is usually a `title` and a `detail` worth
@@ -78,6 +108,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
       headers: {
         ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         ...init?.headers,
       },
       // No caching anywhere in this client. Every one of these reads is a live
@@ -109,6 +140,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Left as text; `describe` handles both.
     }
+  }
+
+  if (response.status === 401) {
+    // The token was rejected: expired beyond the renewal window, or revoked. Tell the
+    // provider so the app shows a login form rather than this error on every page.
+    onUnauthorized?.();
   }
 
   if (!response.ok) {

@@ -45,7 +45,7 @@ Rules:
 
 ## Current state
 
-Milestones 1-10 are complete. M1: solution, seven projects, references, EF Core
+All twelve milestones are complete. M1: solution, seven projects, references, EF Core
 packages, `AppDbContext`, core entities, `/health` and `/api/v1/ping`. M2: the
 `ClaudeProvider` on the official Anthropic .NET SDK, validated options, DI wiring,
 usage tracking with cost estimation, `POST /api/v1/ai/complete`, and a fake provider
@@ -64,6 +64,10 @@ cancellation. M9: memory — a ranked PostgreSQL full-text search over tenant-sc
 memories, recalled once per run into every agent's prompt with its provenance, two
 memory tools through the existing gate, and the memory endpoints. M10: the Next.js
 dashboard, live run progress over PostgreSQL LISTEN/NOTIFY into a SignalR hub, and CORS.
+M11: authentication — JWT access tokens, rotating refresh tokens, the tenant resolved
+from the caller's token, and a fail-closed authorization policy. M12: deployment —
+container images for all four processes, a one-shot migrator, split liveness and
+readiness probes, and a compose stack that brings the whole thing up.
 
 | # | Milestone | Status |
 | - | --------- | ------ |
@@ -77,8 +81,8 @@ dashboard, live run progress over PostgreSQL LISTEN/NOTIFY into a SignalR hub, a
 | M8 | Background workers | Done |
 | M9 | Memory | Done |
 | M10 | Next.js frontend | Done |
-| M11 | Authentication | Next |
-| M12 | Deployment | Pending |
+| M11 | Authentication | Done |
+| M12 | Deployment | Done |
 
 Implement one milestone at a time. Do not generate several modules at once.
 Update this table when a milestone lands.
@@ -431,6 +435,185 @@ so any caller who can reach the hub can watch any run id. The mitigation today i
 deployment, not code. The header on every page says `no auth · single tenant` rather than
 letting the UI imply otherwise.
 
+## Authentication
+
+`Application/Auth/` holds the flow, `Infrastructure/Identity/` the implementations,
+`API/Auth/` the endpoints. Five of them: register, login, refresh, logout, me.
+
+### Two tokens, doing different jobs
+
+An **access token** is a JWT, short-lived (`Auth:AccessTokenMinutes`, 15), and *not
+revocable* — that is the trade a stateless token makes, and its expiry is the only bound
+on how long a stolen one works. `ClockSkew` is zero, because the default five minutes
+would keep a 15-minute token alive for twenty.
+
+A **refresh token** is 256 bits from the RNG, rotated on every use, and the thing that
+*is* revocable — so sessions actually live in `refresh_tokens`, and deleting a row is
+what ends one. Only a SHA-256 of it is stored. Plain SHA, not PBKDF2: password hashing
+is slow because a password is guessable, and there is no dictionary for a random 256-bit
+value — the work factor would only tax every legitimate refresh.
+
+**Reuse detection.** A token presented after it was exchanged means someone has a copy,
+and there is no way to tell which holder is the attacker. The whole `SessionId` chain is
+revoked, including the token the legitimate client is holding. Verified live: the first
+row reads `Rotated.`, its replacement `Reuse detected.`, and both subsequent refreshes
+401.
+
+**Membership is re-read on every refresh**, never trusted from the token. That is what
+makes removing someone take effect within one access token's lifetime instead of within
+a fortnight.
+
+### Where the browser keeps them
+
+Access token: **a module variable in `lib/api.ts`** and nowhere else. Not localStorage,
+not a readable cookie. Refresh token: an **httpOnly cookie** scoped to `/api/v1/auth`. A
+cross-site scripting bug then reaches a credential that dies in minutes rather than the
+long-lived one.
+
+The cost is that nothing survives a reload, so `AuthProvider` calls `/auth/refresh` on
+mount before it knows whether anyone is signed in — and shows a spinner, not a login
+form, until that settles.
+
+`SameSite=Lax`, not `None`: the dashboard and the API differ only by port in
+development, which is same-site. A deployment that splits them across sites needs `None`
+plus `Secure`, and `None` without `Secure` is rejected by browsers — which is why this
+is not simply set to `None`. `Secure` follows `Request.IsHttps` rather than being
+hardcoded either way.
+
+A caller that cannot hold cookies — a script, a test — opts into a body token with
+`X-Agenvory-Token-In-Body: true`.
+
+### Fail-closed authorization
+
+A **fallback policy**, not an attribute per endpoint:
+
+```csharp
+options.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build();
+```
+
+The difference between "every endpoint we remembered is protected" and "every endpoint
+is protected unless it says otherwise". Three say otherwise, out loud: `/health`,
+`/api/v1/ping`, and `/api/v1/auth` minus its authenticated half.
+
+`RunHub` carries `[Authorize]`, and that is **not sufficient on its own**: a run id is a
+guid a caller could have seen anywhere, so `Watch` also reads the run through the
+tenant-filtered repository and refuses one it cannot see. Authentication alone would let
+any signed-in user of any tenant subscribe to any run id they could name.
+
+The hub token arrives as `?access_token=`, because a browser WebSocket cannot set an
+`Authorization` header. Accepted **only on the hub path** — allowing query tokens
+generally would put credentials in every access log and referrer header.
+
+### Passwords
+
+`PasswordHasher<T>` from `Microsoft.Extensions.Identity.Core`, and nothing hand-rolled:
+PBKDF2-HMAC-SHA512, per-password salt, current iteration count, in a versioned format
+that records its own parameters. `NeedsRehash` is acted on at sign-in, the one moment
+the plaintext is available to upgrade a stored hash.
+
+Only the hasher is used, not the rest of Identity — this project has its own users,
+organizations and token flow, and adopting the full stack would mean its schema and its
+opinions about tenancy too.
+
+A login for an unknown address verifies against a dummy hash before failing, so a
+missing account costs the same time as a wrong password and the endpoint cannot be used
+to enumerate addresses. A **failed sign-in is 401; a bad registration is 400** —
+answering 401 to "that password is too short" would send a signup form to a login page.
+
+### Organizations
+
+Registering creates a user, an organization and an Owner membership: whoever creates it
+owns it, because there is nobody else who could. A user may belong to several; the token
+carries exactly one, so login with no `organizationId` and several memberships returns
+**400 with the list** rather than guessing. `/auth/refresh` takes an `organizationId` to
+switch, re-checking the membership.
+
+### Testing it
+
+The API tests fake **storage only**. The hasher, the issuer, the bearer middleware and
+the fallback policy are all real, and `ConfigureClient` attaches a genuinely signed JWT —
+not a test authentication handler that waves requests through.
+
+`CreateAnonymousClient` clears the header afterwards, because `CreateDefaultClient` runs
+`ConfigureClient` too. Without that the "anonymous" client carries the seeded token and
+every 401 assertion silently tests nothing.
+
+The EF stores are covered separately against PostgreSQL in `IdentityStoreTests`, which is
+the only place the `IgnoreQueryFilters` calls in `EfUserDirectory` are exercised.
+
+## Deployment
+
+`docker/` holds three Dockerfiles; `docker-compose.yml` brings up five services:
+postgres, migrator, api, worker, dashboard.
+
+```powershell
+docker compose up -d --build
+```
+
+### Migrations are a step, not a side effect
+
+`Agenvory.API --migrate` applies pending migrations and exits with 0 or 1. Compose runs
+it as the `migrator` service, and the API and Worker wait on
+`service_completed_successfully`.
+
+Not on startup, deliberately. A schema change is the most dangerous thing a deployment
+does: rarely reversible, able to lock tables, and it must happen **exactly once**. Make
+it a side effect of a process starting and it races every replica, repeats on every
+restart loop, and happens when nobody is watching. As its own step it either succeeds
+before anything else starts or the deployment stops with a non-zero exit and an intact
+database.
+
+The migrator runs the **same image** as the API, because the migrator needs the exact
+EF model the API will query against — a separately built image is how a deployment
+migrates to one schema and serves another.
+
+### Liveness and readiness are different questions
+
+`/health` is **liveness** and checks nothing external. `/health/ready` is **readiness**
+and checks PostgreSQL.
+
+A liveness probe that touches the database is a trap: when PostgreSQL goes down every
+replica fails its probe, the orchestrator restarts all of them, and a database outage
+becomes a restart storm that keeps the application down after the database recovers.
+Readiness is the one that should fail — take the instance out of the load balancer,
+leave the process alone. Compose's healthcheck uses readiness, since that is what
+dependents care about.
+
+The Worker has **no healthcheck and no port**. A worker is healthy when it is claiming
+runs, which nothing outside it can see without an endpoint it has no other reason to
+serve. A crash exits the process and the restart policy handles it; a wedged one is
+already handled by `AbandonedRunReaper` returning its lease to the queue.
+
+Workers scale horizontally — `--scale worker=3` — because claiming uses
+`FOR UPDATE SKIP LOCKED`, so replicas take different runs rather than racing.
+
+### The images
+
+All three run as **non-root** and build in multi-stage: project files are copied and
+restored before the sources, so the dependency layer survives an ordinary edit.
+
+- `api.Dockerfile` — `aspnet:10.0`, serves on 8080, published on 5080.
+- `worker.Dockerfile` — `runtime:10.0`, not `aspnet`: no HTTP, one fewer surface.
+- `dashboard.Dockerfile` — `node:22-alpine`, Next standalone output.
+
+**`NEXT_PUBLIC_API_BASE_URL` is a build argument, not a runtime variable.** Next inlines
+`NEXT_PUBLIC_*` into the client bundle, so an image is bound to one API address and a
+second environment needs a second build. A real constraint of this approach, not an
+oversight; the fix, when one image has to serve two environments, is fetching the
+address at runtime from somewhere the page can always reach.
+
+### Configuration and secrets
+
+Compose reads `.env`, which is git-ignored, and uses `${VAR:?message}` so a missing
+`POSTGRES_PASSWORD` or `Auth__SigningKey` stops the stack **before** anything starts,
+with a message naming the variable — rather than containers crash-looping on
+validation. `Claude__ApiKey` is deliberately *not* guarded: the stack is useful without
+it, and only the model calls fail. Beyond local use these belong in a secret manager.
+
+`.dockerignore` keeps `.env`, `.git`, `bin/`, `obj/`, `node_modules/` and the agents'
+workspace out of the build context. Everything in the context is visible to every build
+stage, so this is a confidentiality boundary, not just a speed one.
+
 ## Persistence
 
 14 tables, snake_case via `EFCore.NamingConventions`. EF Core migrations are the source
@@ -460,14 +643,36 @@ module so their shape follows the real task-plan model.
 Enforced by global query filters in `AppDbContext.ApplyTenantFilters`, keyed on
 `ITenantContext.OrganizationId`. A query written anywhere is scoped whether or not its
 author remembered to. `ITenantContext` is deliberately non-nullable: a "no tenant yet"
-branch in every filter is how cross-tenant leaks happen. Until M11,
-`ConfiguredTenantContext` resolves a configured organization, seeded by the initial
-migration as `00000000-0000-0000-0000-000000000001`, so the filters are live and
-exercised now rather than switched on at the end.
+branch in every filter is how cross-tenant leaks happen. Since M11 the API's
+`HttpTenantContext` reads the organization from the caller's validated token and
+**throws** when there is no authenticated caller, rather than falling back to anything.
+
+Infrastructure does not register an `ITenantContext` at all. Each composition root
+declares its own — the API from the token, the Worker per run from the claimed row — so
+a host that forgot fails to start instead of quietly serving one hardcoded organization.
+`ConfiguredTenantContext` is gone.
+
+`AppDbContext` resolves the tenant **lazily, once**. Once, because the filters close over
+it and the tenant must not change mid-unit-of-work. Lazily, because signing in is a
+database operation performed by someone who has no organization yet: reading it in the
+constructor made registration and login throw before they could authenticate anybody.
+The auth queries touch unfiltered tables or ignore the filters explicitly, so they never
+force resolution; anything tenant-scoped still throws without a caller.
 
 Not filtered, on purpose: `organizations` (it is the tenant), `users` (one user can
-belong to several organizations) and `tools` (a platform capability; per-agent
+belong to several organizations), `refresh_tokens` (presented before a tenant exists,
+and looked up by a 256-bit hash) and `tools` (a platform capability; per-agent
 permission decides access). `agent_tools` is filtered through its agent.
+
+`organization_id` is denormalized onto these tables rather than reached through a
+parent, and **it is also a real foreign key** — ten of them, added by
+`TenantForeignKeys`. It was a bare guid until M11 made organizations creatable and a
+deleted test account left its memory behind; skipping the join is a reason to
+denormalize, not a reason to skip referential integrity. All cascade, including
+`usage_records`: a billing ledger for a tenant that no longer exists is not a record
+anyone can act on, so retention is an export-before-delete problem. `agents` cascades
+on a nullable column, so a platform-wide agent (null) survives. Two tests pin both
+halves.
 
 A filter constrains reads only. An insert still has to set `organization_id` correctly —
 the repositories take it from `ITenantContext`, never from the caller.
@@ -510,6 +715,17 @@ Start it with `docker compose up -d postgres`.
 `AGENVORY_TEST_SQL=1` makes the fixture log the SQL a failing test actually sent.
 
 ## Claude API — facts that bite
+
+**The API key is optional at startup.** It was `[Required]` with `ValidateOnStart` from
+M2, which was right when calling Claude was all this process did. By M11 the same
+process served authentication, the dashboard, memory and run history — so a missing key
+meant nobody could sign up, which is how it was found. A missing key now disables the
+model, not the application: the API and Worker each warn once at startup,
+`ClaudeOptions.IsConfigured` reports it, and `ClaudeProvider` throws a non-retryable
+error naming the setting rather than sending a blank key to Anthropic for an
+unexplained 401. The other options are still validated at startup, because a malformed
+`Model` or `Effort` really is a boot error.
+
 
 Call Claude through the official `Anthropic` NuGet package, never hand-rolled
 `HttpClient`. The provider lives in `Infrastructure/AI/Claude/ClaudeProvider.cs`.
@@ -715,6 +931,20 @@ dotnet run --project src/Agenvory.Worker
 docker compose up -d postgres
 ```
 
+The whole stack in containers:
+
+```powershell
+docker compose up -d --build
+```
+
+```powershell
+docker compose logs -f api worker
+```
+
+```powershell
+docker compose up -d --scale worker=3
+```
+
 The dashboard, from `frontend/agenvory-dashboard`:
 
 ```powershell
@@ -741,6 +971,6 @@ frontend/agenvory-dashboard   Next.js dashboard
   src/components/ui/          shadcn/ui primitives, written in place
   src/lib/                    api client, contracts, hooks, formatting
 docs/                         architecture.md, database.md, database.sql, api.md
-docker/                       Dockerfiles (M12)
-docker-compose.yml            local Postgres today, API + Worker later
+docker/                       api, worker and dashboard Dockerfiles
+docker-compose.yml            postgres, migrator, api, worker, dashboard
 ```

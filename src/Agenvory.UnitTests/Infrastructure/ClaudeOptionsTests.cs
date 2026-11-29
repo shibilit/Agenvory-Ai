@@ -4,8 +4,9 @@ using Agenvory.Infrastructure.AI.Claude;
 namespace Agenvory.UnitTests.Infrastructure;
 
 /// <summary>
-/// These options are validated at startup, so a misconfiguration must be a boot
-/// failure rather than a 500 on the first user request.
+/// These options are validated at startup, so a malformed one must be a boot failure
+/// rather than a 400 on the first user request — with one deliberate exception, the
+/// API key, which is allowed to be absent.
 /// </summary>
 public class ClaudeOptionsTests
 {
@@ -22,6 +23,7 @@ public class ClaudeOptionsTests
         var options = new ClaudeOptions { ApiKey = "sk-ant-test" };
 
         Assert.Empty(Validate(options));
+        Assert.True(options.IsConfigured);
     }
 
     [Fact]
@@ -34,11 +36,30 @@ public class ClaudeOptionsTests
     }
 
     [Fact]
-    public void MissingApiKey_IsRejected()
+    public void MissingApiKey_DoesNotStopTheApplicationStarting()
     {
-        var errors = Validate(new ClaudeOptions { ApiKey = "" });
+        var options = new ClaudeOptions { ApiKey = "" };
 
-        Assert.Contains(errors, e => e.MemberNames.Contains(nameof(ClaudeOptions.ApiKey)));
+        // This used to be a validation error, and the application refused to boot. That
+        // was right when calling Claude was all it did; once the same process served
+        // authentication, the dashboard, memory and run history, it meant nobody could
+        // sign up without an Anthropic key. The key is now optional to start.
+        Assert.Empty(Validate(options));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(null)]
+    public void WithoutAnApiKey_TheDeploymentReportsItCannotCallClaude(string? apiKey)
+    {
+        // Optional is not the same as silent. Something has to be able to tell that the
+        // model is unreachable — the startup warning and the provider's own error both
+        // read this, and a blank key must not simply be sent to Anthropic to come back
+        // as an unexplained 401.
+        var options = new ClaudeOptions { ApiKey = apiKey! };
+
+        Assert.False(options.IsConfigured);
     }
 
     [Theory]

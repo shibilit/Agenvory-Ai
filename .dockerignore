@@ -1,0 +1,28 @@
+# Keeps the build context small and, more importantly, keeps secrets and host-built
+# binaries out of it. Everything sent here is visible to every build stage.
+
+.env
+.env.*
+!.env.example
+
+.git/
+.github/
+.vs/
+.vscode/
+.idea/
+.claude/
+
+**/bin/
+**/obj/
+**/node_modules/
+**/.next/
+**/out/
+**/TestResults/
+**/*.user
+**/*.tsbuildinfo
+
+# The agents' sandbox. Host scratch, never part of an image.
+.agenvory-workspace/
+
+docs/
+README.md

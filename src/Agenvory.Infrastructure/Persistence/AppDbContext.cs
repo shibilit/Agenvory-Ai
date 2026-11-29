@@ -12,17 +12,35 @@ namespace Agenvory.Infrastructure.Persistence;
 /// </summary>
 public class AppDbContext : DbContext
 {
-    private readonly Guid _organizationId;
+    private readonly Lazy<Guid> _organizationId;
 
     public AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext tenant)
         : base(options)
     {
         ArgumentNullException.ThrowIfNull(tenant);
 
-        // Captured once per context instance: the query filters close over this field,
-        // and the tenant must not be able to change mid-unit-of-work.
-        _organizationId = tenant.OrganizationId;
+        // Resolved once per context instance, but not until a filtered query actually
+        // needs it. Both halves matter.
+        //
+        // Once, because the query filters close over it and the tenant must not be able
+        // to change mid-unit-of-work.
+        //
+        // Lazily, because signing in is a database operation performed by a caller who
+        // has no organization yet: reading the tenant in this constructor made
+        // registration and login throw before they could authenticate anybody. The auth
+        // queries touch only unfiltered tables, or ignore the filters explicitly, so
+        // they never reach this. Anything that *is* tenant-scoped still throws when
+        // there is no caller — which is the behaviour worth keeping.
+        _organizationId = new Lazy<Guid>(() => tenant.OrganizationId);
     }
+
+    /// <summary>
+    /// The organization every filtered query is scoped to.
+    /// </summary>
+    /// <remarks>
+    /// Referenced by the filter expressions, so reading it is what forces resolution.
+    /// </remarks>
+    private Guid OrganizationId => _organizationId.Value;
 
     public DbSet<Organization> Organizations => Set<Organization>();
 
@@ -51,6 +69,8 @@ public class AppDbContext : DbContext
     public DbSet<UsageRecord> UsageRecords => Set<UsageRecord>();
 
     public DbSet<Approval> Approvals => Set<Approval>();
+
+    public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -114,39 +134,39 @@ public class AppDbContext : DbContext
     private void ApplyTenantFilters(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<OrganizationMember>()
-            .HasQueryFilter(m => m.OrganizationId == _organizationId);
+            .HasQueryFilter(m => m.OrganizationId == OrganizationId);
 
         // Null means a platform-wide agent, visible to every tenant.
         modelBuilder.Entity<Agent>()
-            .HasQueryFilter(a => a.OrganizationId == null || a.OrganizationId == _organizationId);
+            .HasQueryFilter(a => a.OrganizationId == null || a.OrganizationId == OrganizationId);
 
         // Filtered through its agent, which has no organization column of its own.
         modelBuilder.Entity<AgentTool>()
             .HasQueryFilter(at =>
-                at.Agent!.OrganizationId == null || at.Agent.OrganizationId == _organizationId);
+                at.Agent!.OrganizationId == null || at.Agent.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<AgentRun>()
-            .HasQueryFilter(r => r.OrganizationId == _organizationId);
+            .HasQueryFilter(r => r.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<AgentExecution>()
-            .HasQueryFilter(e => e.OrganizationId == _organizationId);
+            .HasQueryFilter(e => e.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<Conversation>()
-            .HasQueryFilter(c => c.OrganizationId == _organizationId);
+            .HasQueryFilter(c => c.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<Message>()
-            .HasQueryFilter(m => m.OrganizationId == _organizationId);
+            .HasQueryFilter(m => m.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<ToolExecution>()
-            .HasQueryFilter(t => t.OrganizationId == _organizationId);
+            .HasQueryFilter(t => t.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<Memory>()
-            .HasQueryFilter(m => m.OrganizationId == _organizationId);
+            .HasQueryFilter(m => m.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<UsageRecord>()
-            .HasQueryFilter(u => u.OrganizationId == _organizationId);
+            .HasQueryFilter(u => u.OrganizationId == OrganizationId);
 
         modelBuilder.Entity<Approval>()
-            .HasQueryFilter(a => a.OrganizationId == _organizationId);
+            .HasQueryFilter(a => a.OrganizationId == OrganizationId);
     }
 }

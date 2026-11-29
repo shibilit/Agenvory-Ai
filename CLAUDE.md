@@ -564,6 +564,27 @@ Three workflows in `.github/workflows/`:
 - **`codeql.yml`** — push, PR, and weekly. The schedule matters: a rule added next month
   finds things in code nobody is touching, which is the code nobody is looking at.
 
+### The first CI run found a real bug
+
+`WorkspaceSandbox` had only ever been exercised on Windows, and the containers only
+ever run Linux. `Path.IsPathRooted(@"C:\Windows\System32\drivers\etc\hosts")` is
+**false** on Linux — it is read as one relative file name containing colons and
+backslashes — so a Windows-style absolute path fell past the "absolute paths are
+refused" gate and was created inside the sandbox. Contained, so never an escape, but a
+control that answers differently in development and in production is not one anybody
+can reason about.
+
+The same root cause hid a second one: on Unix `Path.DirectorySeparatorChar` and
+`AltDirectorySeparatorChar` are both `/`, so splitting a path on the host's separators
+left `logs\.env` as a single segment and the denied-pattern check never saw a `.env` to
+refuse.
+
+Both are fixed by deciding the same way everywhere rather than asking the host:
+`IsAbsolute` refuses a Unix root, a UNC share, a drive letter (including the
+drive-relative `C:file`) and whatever the platform itself calls rooted; backslashes are
+normalised to `/` before resolution, and segments split on both slashes. The suite now
+runs clean on Windows **and** in a Linux container, which is how this was reproduced.
+
 ### Two decisions worth keeping
 
 **CI sets `AGENVORY_REQUIRE_POSTGRES=1`.** The fixture skips when PostgreSQL is
@@ -576,6 +597,13 @@ fails loudly, guard off with no database still skips.
 **`release.yml` re-runs the tests rather than trusting `ci.yml` on the same commit.**
 The two can be triggered independently, and "it passed on a run nobody looked at" is how
 a broken image reaches a registry.
+
+Dependabot ignores **major** bumps it cannot be right about: EF Core and
+`Microsoft.Extensions` (they need .NET 11), TypeScript (7 is the native rewrite), and —
+added after the first run opened three pull requests moving the Dockerfiles to .NET 11
+— the `dotnet/*` base images and `node`. A base image follows the framework the
+solution targets, so a major bump there is a port, not an update. Patch and minor bumps
+are still wanted; those are the security fixes.
 
 Permissions are read-only at the workflow level; `packages: write` is scoped to the
 publish job alone, so the test job cannot use it. Concurrency cancels superseded runs on

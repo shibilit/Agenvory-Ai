@@ -61,3 +61,19 @@ updates:
       interval: weekly
       day: monday
     target-branch: develop
+    ignore:
+      # The base images follow the framework this solution targets, so a major bump
+      # here is not an update — it is a port. The first run of this config opened three
+      # pull requests moving the Dockerfiles to .NET 11, which `global.json` pins
+      # against and `net10.0` would not build on. Patch and minor bumps are still
+      # wanted: those are the security fixes.
+      - dependency-name: 'mcr.microsoft.com/dotnet/sdk'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'mcr.microsoft.com/dotnet/aspnet'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'mcr.microsoft.com/dotnet/runtime'
+        update-types: [version-update:semver-major]
+      # Node likewise: the dashboard builds on an LTS line, and moving off it is a
+      # decision about what the project supports rather than a dependency bump.
+      - dependency-name: 'node'
+        update-types: [version-update:semver-major]

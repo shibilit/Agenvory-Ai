@@ -50,7 +50,16 @@ public sealed class WorkspaceSandbox
         // An absolute path is refused outright rather than silently reinterpreted: a
         // model asking for C:\Windows\... or /etc/passwd should be told no, not quietly
         // handed a different file.
-        if (Path.IsPathRooted(requestedPath))
+        //
+        // Judged the same way on every platform, not through Path.IsPathRooted, which
+        // answers differently depending on where it runs. On Linux that call says
+        // `C:\Windows\System32\drivers\etc\hosts` is a *relative* path -- one file whose
+        // name happens to contain colons and backslashes -- so it fell through and was
+        // created inside the sandbox. Contained, so not an escape, but a path that is
+        // refused in development and accepted in production is not a control anybody
+        // can reason about. CI found this the first time these tests ran on Linux,
+        // which is also the only place this ships.
+        if (IsAbsolute(requestedPath))
         {
             error =
                 "Paths must be relative to the workspace root. " +
@@ -58,11 +67,18 @@ public sealed class WorkspaceSandbox
             return null;
         }
 
+        // Backslash means "separator" here whatever the platform. Path.Combine and the
+        // segment split below both use the host's separators, so on Linux `logs\.env`
+        // would be a single file name: it would not be split, and the denied-pattern
+        // check would never see a `.env` segment to refuse. Normalising first means the
+        // same request is broken into the same segments everywhere.
+        var normalized = requestedPath.Replace('\\', '/');
+
         string resolved;
 
         try
         {
-            resolved = Path.GetFullPath(Path.Combine(Root, requestedPath));
+            resolved = Path.GetFullPath(Path.Combine(Root, normalized));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -93,6 +109,36 @@ public sealed class WorkspaceSandbox
         return resolved;
     }
 
+    /// <summary>
+    /// Whether a requested path points somewhere absolute, judged identically on every
+    /// platform.
+    /// </summary>
+    /// <remarks>
+    /// Four shapes, all refused: a Unix root (<c>/etc/passwd</c>), a UNC share
+    /// (<c>\\server\share</c>), a drive-qualified Windows path (<c>C:\Windows</c>), and
+    /// whatever the host itself considers rooted. The last is kept so a platform with
+    /// a rooting rule not listed here is still covered; the first three exist because
+    /// the host's own answer is not the same on Windows and Linux.
+    /// </remarks>
+    private static bool IsAbsolute(string requestedPath)
+    {
+        var path = requestedPath.Replace('\\', '/');
+
+        if (path.StartsWith('/'))
+        {
+            return true;
+        }
+
+        // A drive letter, with or without a separator: `C:`, `C:/x`, and the
+        // drive-relative `C:x`, which on Windows means "wherever C: is pointing".
+        if (path.Length >= 2 && path[1] == ':' && char.IsLetter(path[0]))
+        {
+            return true;
+        }
+
+        return Path.IsPathRooted(requestedPath);
+    }
+
     /// <summary>The path as the model should see it: relative, forward slashes.</summary>
     public string ToRelative(string absolutePath) =>
         Path.GetRelativePath(Root, absolutePath).Replace('\\', '/');
@@ -108,8 +154,11 @@ public sealed class WorkspaceSandbox
     {
         var relative = Path.GetRelativePath(Root, absolutePath);
 
+        // Both slashes, always. On Unix Path.AltDirectorySeparatorChar is also '/', so
+        // splitting on the host's separators alone would leave a backslash inside a
+        // segment and a denied name could hide behind one.
         var segments = relative.Split(
-            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            ['/', '\\'],
             StringSplitOptions.RemoveEmptyEntries);
 
         foreach (var segment in segments)

@@ -26,7 +26,7 @@ RUN dotnet publish src/Agenvory.Worker/Agenvory.Worker.csproj \
 
 # The runtime image, not aspnet: the Worker serves no HTTP and the smaller base is one
 # fewer surface to patch.
-FROM mcr.microsoft.com/dotnet/runtime:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/runtime:11.0 AS runtime
 WORKDIR /app
 
 # The workspace the file tools are confined to.

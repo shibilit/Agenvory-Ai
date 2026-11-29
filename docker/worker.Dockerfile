@@ -3,7 +3,7 @@
 # Build from the repository root:
 #   docker build -f docker/worker.Dockerfile -t agenvory-worker .
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 COPY Agenvory.sln ./

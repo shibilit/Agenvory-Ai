@@ -1,0 +1,9 @@
+# An operator console for one organization's agent runs, their deliverables and their
+# token spend. Nothing here is meant to be indexed, and a crawler that reaches it is
+# already somewhere it should not be — but saying so costs nothing.
+#
+# This file also keeps public/ in git. The directory was empty, git does not store
+# empty directories, and the dashboard Dockerfile copies it: the image built on a
+# machine where the folder happened to exist and failed on a fresh checkout in CI.
+User-agent: *
+Disallow: /

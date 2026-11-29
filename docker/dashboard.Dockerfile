@@ -10,14 +10,14 @@
 # address at runtime from an endpoint the page can always reach, which is worth doing
 # the first time one image genuinely has to serve two environments.
 
-FROM node:22-alpine AS deps
+FROM node:26-alpine AS deps
 WORKDIR /app
 
 # Lockfile only, so this layer survives any source change.
 COPY frontend/agenvory-dashboard/package.json frontend/agenvory-dashboard/package-lock.json ./
 RUN npm ci
 
-FROM node:22-alpine AS build
+FROM node:26-alpine AS build
 WORKDIR /app
 
 ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:5080
@@ -30,7 +30,7 @@ COPY frontend/agenvory-dashboard/ ./
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
-FROM node:22-alpine AS runtime
+FROM node:26-alpine AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production

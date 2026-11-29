@@ -66,14 +66,56 @@ public class WorkspaceSandboxTests : IDisposable
     [InlineData(@"C:\Windows\System32\drivers\etc\hosts")]
     [InlineData("/etc/passwd")]
     [InlineData(@"\\server\share\file.txt")]
+    [InlineData("C:/Windows/System32/config/SAM")]
+    // Drive-relative: on Windows this means "wherever C: is currently pointing",
+    // which is not a place the caller named.
+    [InlineData(@"C:secrets.txt")]
     public void Resolve_RefusesAnAbsolutePathOutright(string requested)
     {
         // Refused rather than reinterpreted: a model asking for /etc/passwd should be
         // told no, not quietly handed a different file.
+        //
+        // Judged the same way on every platform. These ran only on Windows until CI
+        // put them on Linux, where Path.IsPathRooted calls a Windows path *relative* —
+        // so C:\Windows\... fell through and was created inside the sandbox as one
+        // oddly-named file. Contained, so never an escape, but a control that answers
+        // differently in development and in production is not one anybody can reason
+        // about, and the containers only ever run Linux.
         var resolved = _sandbox.Resolve(requested, out var error);
 
         Assert.Null(resolved);
         Assert.Contains("must be relative", error);
+    }
+
+    [Theory]
+    [InlineData(@"logs\.env")]
+    [InlineData(@"nested\deeper\.env")]
+    [InlineData(@"a/b\c\.env")]
+    public void Resolve_TreatsABackslashAsASeparatorOnEveryPlatform(string requested)
+    {
+        // On Unix, Path.DirectorySeparatorChar and AltDirectorySeparatorChar are both
+        // '/', so splitting on the host's separators leaves logs\.env whole — one
+        // segment, which the denied-pattern check never recognizes as .env. It would
+        // then be written as a single file with backslashes in its name, defeating a
+        // rule that holds perfectly well on Windows.
+        var resolved = _sandbox.Resolve(requested, out var error);
+
+        Assert.Null(resolved);
+        Assert.Equal("That file is not readable or writable through this tool.", error);
+    }
+
+    [Fact]
+    public void Resolve_NormalizesBackslashesInAnAllowedPath()
+    {
+        // The other half: a legitimate nested path written with backslashes resolves to
+        // the same place a forward-slash one does, rather than becoming a single file
+        // with a strange name.
+        var viaBackslash = _sandbox.Resolve(@"reports\q3\summary.md", out var backslashError);
+        var viaForward = _sandbox.Resolve("reports/q3/summary.md", out var forwardError);
+
+        Assert.Null(backslashError);
+        Assert.Null(forwardError);
+        Assert.Equal(viaForward, viaBackslash);
     }
 
     [Theory]

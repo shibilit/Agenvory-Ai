@@ -31,15 +31,44 @@ public sealed class PostgresFixture : IAsyncLifetime
 
     public bool Available => ConnectionString is not null;
 
+    /// <summary>
+    /// When set, an unreachable PostgreSQL is a test failure rather than a skip.
+    /// </summary>
+    /// <remarks>
+    /// Skipping is right on a developer's machine: not everyone has Docker running, and
+    /// a suite that cannot be run at all is a suite nobody runs. It is wrong in CI,
+    /// where a green build that quietly skipped every database test is worse than a red
+    /// one — it reports verification that never happened. The pipeline sets this.
+    /// </remarks>
+    public const string RequirePostgresVariable = "AGENVORY_REQUIRE_POSTGRES";
+
+    private static bool PostgresIsRequired =>
+        Environment.GetEnvironmentVariable(RequirePostgresVariable) is "1" or "true";
+
+    /// <summary>
+    /// Records why the database tests cannot run — or throws, when this environment
+    /// said they must.
+    /// </summary>
+    private void CannotRun(string reason)
+    {
+        if (PostgresIsRequired)
+        {
+            throw new InvalidOperationException(
+                $"{RequirePostgresVariable} is set, so PostgreSQL must be reachable. {reason}");
+        }
+
+        SkipReason = reason;
+    }
+
     public async Task InitializeAsync()
     {
         var adminConnection = BuildAdminConnectionString();
 
         if (adminConnection is null)
         {
-            SkipReason =
+            CannotRun(
                 "No PostgreSQL connection string. Set ConnectionStrings__Postgres in .env " +
-                "and run: docker compose up -d postgres";
+                "and run: docker compose up -d postgres");
             return;
         }
 
@@ -49,9 +78,9 @@ public sealed class PostgresFixture : IAsyncLifetime
         }
         catch (Exception ex) when (ex is NpgsqlException or TimeoutException)
         {
-            SkipReason =
+            CannotRun(
                 $"PostgreSQL is not reachable ({ex.GetType().Name}: {ex.Message}). " +
-                "Start it with: docker compose up -d postgres";
+                "Start it with: docker compose up -d postgres");
             return;
         }
 

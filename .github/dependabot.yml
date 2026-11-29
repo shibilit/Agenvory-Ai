@@ -1,0 +1,79 @@
+version: 2
+
+# Weekly rather than daily. A flood of pull requests nobody reviews is indistinguishable
+# from no updates at all, and worse — it trains people to merge dependency bumps without
+# reading them.
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    # Pull requests go to develop, like everything else. Dependabot targets the default
+    # branch otherwise, which here is the release branch.
+    target-branch: develop
+    groups:
+      # One pull request for the framework, not fifteen. These version together and a
+      # partial bump does not restore.
+      microsoft:
+        patterns:
+          - 'Microsoft.*'
+          - 'System.*'
+    ignore:
+      # This solution targets .NET 10. EF Core 11 and Microsoft.Extensions 11 require
+      # .NET 11 and will not restore, so a major bump here is noise, not an update.
+      - dependency-name: 'Microsoft.EntityFrameworkCore*'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'Microsoft.Extensions.*'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'Microsoft.AspNetCore.*'
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: npm
+    directory: /frontend/agenvory-dashboard
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    target-branch: develop
+    groups:
+      react:
+        patterns: ['react', 'react-dom', '@types/react', '@types/react-dom']
+      next:
+        patterns: ['next', 'eslint-config-next']
+    ignore:
+      # Pinned to the 5.9 line deliberately — see CLAUDE.md. TypeScript 7 is the native
+      # rewrite, and moving to it is a decision, not a dependency bump.
+      - dependency-name: 'typescript'
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    target-branch: develop
+
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
+      day: monday
+    target-branch: develop
+    ignore:
+      # The base images follow the framework this solution targets, so a major bump
+      # here is not an update — it is a port. The first run of this config opened three
+      # pull requests moving the Dockerfiles to .NET 11, which `global.json` pins
+      # against and `net10.0` would not build on. Patch and minor bumps are still
+      # wanted: those are the security fixes.
+      - dependency-name: 'mcr.microsoft.com/dotnet/sdk'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'mcr.microsoft.com/dotnet/aspnet'
+        update-types: [version-update:semver-major]
+      - dependency-name: 'mcr.microsoft.com/dotnet/runtime'
+        update-types: [version-update:semver-major]
+      # Node likewise: the dashboard builds on an LTS line, and moving off it is a
+      # decision about what the project supports rather than a dependency bump.
+      - dependency-name: 'node'
+        update-types: [version-update:semver-major]

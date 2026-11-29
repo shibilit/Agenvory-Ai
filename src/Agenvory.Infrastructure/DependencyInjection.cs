@@ -5,6 +5,7 @@ using Agenvory.Infrastructure.AI;
 using Agenvory.Infrastructure.AI.Claude;
 using Agenvory.Infrastructure.Mcp;
 using Agenvory.Application.Auth;
+using Agenvory.Infrastructure.Approvals;
 using Agenvory.Infrastructure.Identity;
 using Agenvory.Infrastructure.Memories;
 using Agenvory.Infrastructure.Persistence;
@@ -126,6 +127,7 @@ public static class DependencyInjection
         services.AddScoped<IUserDirectory, EfUserDirectory>();
         services.AddScoped<IRefreshTokenStore, EfRefreshTokenStore>();
         services.AddScoped<AuthenticationService>();
+        services.AddScoped<IApprovalService, EfApprovalService>();
 
         services.AddAgenvoryRunDispatcher(configuration);
 

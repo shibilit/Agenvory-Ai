@@ -3,6 +3,7 @@ using System.Text.Json;
 using Json.Schema;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Agenvory.Application.Interfaces;
 
 namespace Agenvory.Application.Tools;
 
@@ -10,6 +11,12 @@ namespace Agenvory.Application.Tools;
 public sealed class ToolExecutor : IToolExecutor
 {
     private readonly IToolRegistry _registry;
+
+    /// <summary>
+    /// Optional: where a refused approval-gated call is written down. Null simply means
+    /// nothing is recorded — the refusal itself does not depend on it.
+    /// </summary>
+    private readonly IApprovalService? _approvals;
     private readonly IToolExecutionRecorder _recorder;
     private readonly ToolOptions _options;
     private readonly ILogger<ToolExecutor> _logger;
@@ -18,12 +25,55 @@ public sealed class ToolExecutor : IToolExecutor
         IToolRegistry registry,
         IToolExecutionRecorder recorder,
         IOptions<ToolOptions> options,
-        ILogger<ToolExecutor> logger)
+        ILogger<ToolExecutor> logger,
+        IApprovalService? approvals = null)
     {
         _registry = registry;
         _recorder = recorder;
         _options = options.Value;
         _logger = logger;
+        _approvals = approvals;
+    }
+
+    /// <summary>
+    /// Writes a refused call to the approvals queue. Never throws.
+    /// </summary>
+    /// <remarks>
+    /// The caller is already refusing this call; failing it a second time because the
+    /// queue entry could not be written helps nobody, and the refusal is in
+    /// <c>tool_executions</c> regardless.
+    /// </remarks>
+    private async Task RequestApprovalAsync(
+        ToolInvocation invocation,
+        ITool tool,
+        CancellationToken cancellationToken)
+    {
+        if (_approvals is null || invocation.RunId is null)
+        {
+            // No run id means no run to attach the request to — the playground and the
+            // single-completion endpoint. There is nothing for an operator to approve
+            // in a call that belongs to no run.
+            return;
+        }
+
+        try
+        {
+            await _approvals.RequestAsync(
+                new NewApprovalRequest(
+                    RunId: invocation.RunId.Value,
+                    ToolName: tool.Name,
+                    AgentName: invocation.AgentName,
+                    ActionDescription: tool.Description,
+                    ActionPayload: invocation.InputJson),
+                cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Could not queue an approval request for {ToolName} on run {RunId}.",
+                tool.Name, invocation.RunId);
+        }
     }
 
     public async Task<ToolInvocationResult> ExecuteAsync(
@@ -74,14 +124,27 @@ public sealed class ToolExecutor : IToolExecutor
                 $"No tool named '{invocation.ToolName}' is registered.");
         }
 
-        // 2. Human approval. Until the approval workflow lands, a tool that can affect
-        //    the outside world is refused rather than run unsupervised.
+        // 2. Human approval. A tool that can affect the outside world is refused rather
+        //    than run unsupervised — and the request is written to the approvals queue
+        //    so an operator can see what was blocked and decide on it.
+        //
+        //    The decision does not come back here. Acting on an approval means pausing
+        //    the run at this call and resuming after the answer, which needs the
+        //    orchestrator's state persisted; until that exists, approving records a
+        //    judgement rather than authorizing anything. The message says so, because a
+        //    model told "ask a human" would otherwise wait for something that is not
+        //    coming.
         if (tool.RequiresApproval && !_options.AllowUnapprovedSensitiveTools)
         {
+            await RequestApprovalAsync(invocation, tool, cancellationToken);
+
             return Denied(
                 invocation, stopwatch,
-                $"'{tool.Name}' needs human approval, which is not yet implemented. " +
-                "The call was not executed.");
+                $"'{tool.Name}' can affect things outside this system, so it needs a " +
+                "person to approve it. The call was not executed and will not be " +
+                "retried automatically; the request has been added to the approvals " +
+                "queue. Carry on without this tool and say in your output what you " +
+                "would have done.");
         }
 
         // 3. Input validation against the tool's own schema.

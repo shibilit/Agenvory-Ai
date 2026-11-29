@@ -59,6 +59,7 @@ docs/                          architecture, database, API
 - [Architecture](docs/architecture.md)
 - [Database](docs/database.md)
 - [API](docs/api.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) — branching, CI and what to run before a PR
 - [CLAUDE.md](CLAUDE.md) — project instructions and milestone tracker
 
 ## Trying the Claude integration
@@ -190,6 +191,17 @@ reaches only this organization's memories:
 Every call passes one gate, in this order: the calling agent's permission, then the
 tool's registration, then approval, then JSON Schema validation — and only then does
 anything run. All of it is written to `tool_executions`, refusals included.
+
+A tool that can affect the outside world is refused and the request is added to the
+approvals queue:
+
+```powershell
+curl http://localhost:5080/api/v1/approvals?status=Pending -H "Authorization: Bearer $token"
+```
+
+Approving records a decision; it does not run the action. Doing that needs a run that
+can pause at the call and resume after the answer, which is not built — so the queue is
+the audit half: what was blocked, for which run, with what input, and what was decided.
 
 Paths are resolved by the filesystem and then checked for containment, so `..`,
 absolute paths and symlinks cannot reach outside the sandbox. Secret-looking names

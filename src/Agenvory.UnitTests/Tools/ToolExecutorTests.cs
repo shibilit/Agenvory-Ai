@@ -1,4 +1,6 @@
 using Agenvory.Application.Tools;
+using Agenvory.Domain.Enums;
+using Agenvory.Application.Interfaces;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -80,12 +82,51 @@ public class ToolExecutorTests
         }
     }
 
+    private readonly RecordingApprovalService _approvals = new();
+
     private ToolExecutor CreateExecutor(ITool tool, ToolOptions? options = null) =>
         new(
             new ToolRegistry([tool]),
             _recorder,
             Options.Create(options ?? new ToolOptions()),
-            NullLogger<ToolExecutor>.Instance);
+            NullLogger<ToolExecutor>.Instance,
+            _approvals);
+
+    /// <summary>Captures what reached the approvals queue, and can fail on demand.</summary>
+    private sealed class RecordingApprovalService : IApprovalService
+    {
+        public List<NewApprovalRequest> Requested { get; } = [];
+
+        public Exception? Throw { get; set; }
+
+        public Task<ApprovalRequest?> RequestAsync(
+            NewApprovalRequest request, CancellationToken cancellationToken)
+        {
+            if (Throw is not null)
+            {
+                throw Throw;
+            }
+
+            Requested.Add(request);
+
+            return Task.FromResult<ApprovalRequest?>(new ApprovalRequest(
+                Guid.NewGuid(), request.RunId, request.ActionDescription,
+                request.ActionPayload, ApprovalStatus.Pending, null, null, null,
+                DateTimeOffset.UtcNow));
+        }
+
+        public Task<IReadOnlyList<ApprovalRequest>> ListAsync(
+            ApprovalStatus? status, int limit, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<ApprovalRequest>>([]);
+
+        public Task<ApprovalRequest?> FindAsync(Guid id, CancellationToken cancellationToken) =>
+            Task.FromResult<ApprovalRequest?>(null);
+
+        public Task<ApprovalRequest?> DecideAsync(
+            Guid id, bool approved, Guid? decidedBy, string? note,
+            CancellationToken cancellationToken) =>
+            Task.FromResult<ApprovalRequest?>(null);
+    }
 
     private static ToolInvocation Invocation(
         string toolName = "echo",
@@ -152,8 +193,89 @@ public class ToolExecutorTests
         var result = await executor.ExecuteAsync(Invocation(), default);
 
         Assert.True(result.Denied);
-        Assert.Contains("needs human approval", result.FailureReason);
+        Assert.Contains("needs a person to approve it", result.FailureReason);
         Assert.Equal(0, tool.CallCount);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_QueuesARefusedApprovalGatedCallWithItsInput()
+    {
+        var executor = CreateExecutor(new EchoTool(requiresApproval: true));
+
+        await executor.ExecuteAsync(
+            Invocation(input: """{"message":"send the notice"}"""), default);
+
+        var queued = Assert.Single(_approvals.Requested);
+
+        Assert.Equal("echo", queued.ToolName);
+        Assert.Equal("developer", queued.AgentName);
+        // The input the model actually asked for. An operator deciding whether this
+        // should have been allowed cannot do it from the tool name alone.
+        Assert.Contains("send the notice", queued.ActionPayload);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TellsTheModelTheCallWillNotBeRetried()
+    {
+        var executor = CreateExecutor(new EchoTool(requiresApproval: true));
+
+        var result = await executor.ExecuteAsync(Invocation(), default);
+
+        // Nothing comes back to run this later, so a model told only "ask a human"
+        // would sit waiting for something that is not coming. It has to be told to
+        // carry on without the tool.
+        Assert.Contains("not be retried", result.FailureReason);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_StillRefuses_WhenTheQueueCannotBeWritten()
+    {
+        _approvals.Throw = new InvalidOperationException("the database is unreachable");
+        var tool = new EchoTool(requiresApproval: true);
+        var executor = CreateExecutor(tool);
+
+        var result = await executor.ExecuteAsync(Invocation(), default);
+
+        // The refusal is the safety property; the queue entry is a convenience. Losing
+        // the row must not turn into running the tool, nor into a different error.
+        Assert.True(result.Denied);
+        Assert.Equal(0, tool.CallCount);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_QueuesNothingForACallThatBelongsToNoRun()
+    {
+        var executor = CreateExecutor(new EchoTool(requiresApproval: true));
+
+        var result = await executor.ExecuteAsync(
+            new ToolInvocation(
+                ToolUseId: "toolu_1",
+                ToolName: "echo",
+                InputJson: """{"message":"hi"}""",
+                AllowedTools: ["echo"],
+                RunId: null,
+                AgentName: "developer"),
+            default);
+
+        // The playground and the completion endpoint call tools outside any run. There
+        // is nothing for an operator to approve in a call that belongs to no run, and a
+        // queue full of them would bury the ones that matter.
+        Assert.True(result.Denied);
+        Assert.Empty(_approvals.Requested);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_QueuesNothingWhenApprovalGatingIsTurnedOff()
+    {
+        var executor = CreateExecutor(
+            new EchoTool(requiresApproval: true),
+            new ToolOptions { AllowUnapprovedSensitiveTools = true });
+
+        await executor.ExecuteAsync(Invocation(), default);
+
+        // The tool ran. There is no decision outstanding, so nothing should be sitting
+        // in the queue implying there is.
+        Assert.Empty(_approvals.Requested);
     }
 
     [Fact]

@@ -541,6 +541,47 @@ every 401 assertion silently tests nothing.
 The EF stores are covered separately against PostgreSQL in `IdentityStoreTests`, which is
 the only place the `IgnoreQueryFilters` calls in `EfUserDirectory` are exercised.
 
+## Branches and CI
+
+```
+feature/*  ->  develop  ->  master
+```
+
+`master` is what is deployed; every commit on it is a release, so nothing reaches it
+except a merge from `develop`. Everything goes through `develop` first — that is the
+point of having two, so `master` stays releasable while work accumulates elsewhere.
+A `hotfix/*` branches from `master` and merges to **both**, because a fix that lands on
+only one comes back as a regression the next time they meet.
+
+Three workflows in `.github/workflows/`:
+
+- **`ci.yml`** — push and PR to either branch. .NET build with `-warnaserror`, tests
+  against a real `postgres:17` service container, dashboard typecheck/lint/build, and
+  all three images built (not pushed). Image builds need the code to be good first, so
+  they wait on the other two jobs.
+- **`release.yml`** — push to `develop` or `master`. Re-runs the tests, then publishes
+  to GHCR tagged by branch and sha, with `latest` only on `master`.
+- **`codeql.yml`** — push, PR, and weekly. The schedule matters: a rule added next month
+  finds things in code nobody is touching, which is the code nobody is looking at.
+
+### Two decisions worth keeping
+
+**CI sets `AGENVORY_REQUIRE_POSTGRES=1`.** The fixture skips when PostgreSQL is
+unreachable, which is right on a developer's machine — a suite that cannot run at all is
+a suite nobody runs — and wrong in CI, where a green build that quietly skipped every
+database test reports verification that never happened. With the variable set, an
+unreachable database throws instead. Both paths are verified: guard on with no database
+fails loudly, guard off with no database still skips.
+
+**`release.yml` re-runs the tests rather than trusting `ci.yml` on the same commit.**
+The two can be triggered independently, and "it passed on a run nobody looked at" is how
+a broken image reaches a registry.
+
+Permissions are read-only at the workflow level; `packages: write` is scoped to the
+publish job alone, so the test job cannot use it. Concurrency cancels superseded runs on
+every branch except `master`, where each commit's result is a record worth having, and
+never cancels a publish — a half-finished one leaves a tag pointing at nothing.
+
 ## Deployment
 
 `docker/` holds three Dockerfiles; `docker-compose.yml` brings up five services:

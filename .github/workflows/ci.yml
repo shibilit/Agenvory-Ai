@@ -1,0 +1,163 @@
+name: CI
+
+# Every push to a long-lived branch, and every pull request into one. A pull request
+# into develop is the normal path; the push triggers catch anything that lands on a
+# branch directly.
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+    branches: [develop, master]
+  # So a pipeline change can be exercised without inventing a commit.
+  workflow_dispatch:
+
+# A second push to the same branch makes the first run's answer irrelevant, so cancel
+# it. Not on master: there, every commit's result is a record worth having.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+# Read-only by default. A workflow that can write to the repository is a workflow that
+# a malicious pull request can use to write to the repository.
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  backend:
+    name: .NET build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      # A real PostgreSQL, not a mock. The persistence tests are the only coverage of
+      # the tenant filters, the generated tsvector, the LISTEN/NOTIFY round trip and
+      # the cascade behaviour — none of which an in-memory provider can answer.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agenvory_db
+          POSTGRES_USER: agenvory_user
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agenvory_user -d agenvory_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore
+
+      # Warnings as errors here rather than in the csproj: a local build should not
+      # stop on an unused variable mid-thought, but nothing with a warning should merge.
+      - name: Build
+        run: dotnet build --configuration Release --no-restore -warnaserror
+
+      - name: Test
+        env:
+          ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=agenvory_db;Username=agenvory_user;Password=ci_postgres_password
+          # Without this the fixture *skips* when PostgreSQL is unreachable, and a
+          # green build would be reporting verification that never happened. Here, an
+          # unreachable database is a failure.
+          AGENVORY_REQUIRE_POSTGRES: '1'
+        run: >-
+          dotnet test
+          --configuration Release
+          --no-build
+          --logger "trx;LogFileName=results.trx"
+          --logger "console;verbosity=normal"
+          --results-directory artifacts/test-results
+
+      - name: Upload test results
+        # Especially on failure: the trx is the only way to see which test broke once
+        # the runner is gone.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: artifacts/test-results
+          retention-days: 14
+
+  frontend:
+    name: Dashboard typecheck, lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend/agenvory-dashboard
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/agenvory-dashboard/package-lock.json
+
+      # `ci`, not `install`: it installs exactly the lockfile and fails if package.json
+      # and the lock have drifted, which is the whole point of committing a lockfile.
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+  images:
+    name: Container images build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Only once the code is known good. Building images for a broken commit wastes
+    # several minutes to produce something nobody should run.
+    needs: [backend, frontend]
+
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [api, worker, dashboard]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Built but not pushed. This job answers "does the Dockerfile still work", which
+      # is a question every pull request should answer; publishing is release.yml's
+      # job and happens only for branches that mean something.
+      - name: Build ${{ matrix.image }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/${{ matrix.image }}.Dockerfile
+          push: false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}

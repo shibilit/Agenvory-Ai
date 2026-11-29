@@ -59,6 +59,7 @@ docs/                          architecture, database, API
 - [Architecture](docs/architecture.md)
 - [Database](docs/database.md)
 - [API](docs/api.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) — branching, CI and what to run before a PR
 - [CLAUDE.md](CLAUDE.md) — project instructions and milestone tracker
 
 ## Trying the Claude integration

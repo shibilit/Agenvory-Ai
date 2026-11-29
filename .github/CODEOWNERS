@@ -1,0 +1,12 @@
+# Review is required for everything by default.
+*                           @shibilyy
+
+# The places where a mistake is expensive and quiet. Called out so they are never
+# swept along in a large diff: tenancy and authentication decide who sees whose data,
+# migrations are hard to reverse, and the pipeline can publish and hold credentials.
+/src/Agenvory.API/Auth/                     @shibilyy
+/src/Agenvory.Application/Auth/             @shibilyy
+/src/Agenvory.Infrastructure/Identity/      @shibilyy
+/src/Agenvory.Infrastructure/Persistence/   @shibilyy
+/.github/workflows/                         @shibilyy
+/docker/                                    @shibilyy
